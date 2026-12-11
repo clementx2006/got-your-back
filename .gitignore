@@ -72,3 +72,38 @@ privatekey.p12
 *.tar.xz
 *.wixobj
 *.wixpdb
+
+# Additional OAuth credential protection
+client_secret_*.json*
+client_secrets.json.*
+oauth2service.json.*
+*.cfg.*
+oauth2.txt*
+oauth2service-*.json
+.gyb-personal/
+*.pem
+*.key
+
+# Environment variables and tokens
+.env
+.env.*
+!.env.example
+.envrc
+
+# Additional email backup protection
+*.eml
+*.mbox
+*.sqlite3
+*.sqlite-*
+*.db
+*.db-*
+
+# Python development
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# macOS
+.DS_Store

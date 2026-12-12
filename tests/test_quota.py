@@ -1,0 +1,640 @@
+import base64
+import io
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from googleapiclient.errors import HttpError
+from googleapiclient.http import BatchHttpRequest
+from httplib2 import Response
+
+import gyb
+
+
+def error(status, reason='unknown'):
+    body = {'error': {'errors': [{'reason': reason}]}}
+    return HttpError(Response({'status': str(status)}), json.dumps(body).encode())
+
+
+def read(fmt='raw'):
+    return SimpleNamespace(resumable=None, methodId='gmail.users.messages.get',
+                           uri='https://example.invalid/?fields=id&format=' + fmt)
+
+
+def multipart(*parts):
+    body = ''
+    for key, status, payload in parts:
+        body += (f'--fake\r\nContent-Type: application/http\r\n'
+                 f'Content-ID: <response-test + {key}>\r\n\r\n'
+                 f'HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\n\r\n'
+                 f'{json.dumps(payload)}\r\n')
+    return (Response({'status': '200', 'content-type': 'multipart/mixed; boundary=fake'}),
+            (body + '--fake--\r\n').encode())
+
+def offline_gmail(*responses):
+    from googleapiclient.discovery import build
+    http = SimpleNamespace(request=Mock(spec=[], side_effect=responses))
+    gmail = build('gmail', 'v1', http=http, static_discovery=True, cache_discovery=False)
+    return gmail, http
+
+
+class QuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.limiter = gyb.GmailLimiter()
+        for replacement in (
+            patch.object(gyb, 'gmail_limiter', self.limiter),
+            patch.object(gyb.time, 'monotonic', lambda: self.now),
+            patch.object(gyb.time, 'sleep', self.sleep),
+            patch.object(gyb.random, 'randint', return_value=500),
+            patch('sys.stderr', new_callable=io.StringIO),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        self.sent = []
+        self.gmail = Mock()
+        self.gmail.new_batch_http_request.side_effect = self.batch
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def batch(self):
+        batch = BatchHttpRequest(batch_uri='https://example.invalid/batch')
+
+        def execute():
+            self.sent.append(list(batch._order))
+            result = self.results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            if callable(result):
+                result = result(batch._order)
+            for key, value in result.items():
+                if isinstance(value, Exception):
+                    batch._callbacks[key](key, None, value)
+                else:
+                    batch._callbacks[key](key, value, None)
+
+        batch.execute = execute
+        return batch
+
+    def test_formats(self):
+        for fmt in ('raw', 'full', 'html', '', 'unknown'):
+            self.assertEqual(gyb.gmailCost(read(fmt)), 60)
+        for fmt in ('metadata', 'minimal'):
+            self.assertEqual(gyb.gmailCost(read(fmt)), 20)
+        self.assertEqual(gyb.gmailCost(read('%6dinimal')), 20)
+
+    def test_rolling_limit(self):
+        events = []
+        for units in [60, 600, 20, 5, 1250, 600] * 20:
+            self.limiter.acquire(units)
+            events.append((self.now, units))
+            self.assertLessEqual(sum(c for t, c in events if t > self.now - 60), 2400)
+        with self.assertRaises(ValueError):
+            self.limiter.acquire(2500)
+
+    def test_partial_retry(self):
+        self.results = [{'a': {'id': 'a'}, 'b': error(403, 'rateLimitExceeded')},
+                        {'b': error(429)}, {'b': {'id': 'b'}}]
+        callback = Mock()
+        count = gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read('minimal')}, callback)
+        self.assertEqual(count, 2)
+        self.assertEqual(self.sent, [['a', 'b'], ['b'], ['b']])
+        self.assertEqual([c for _, c in self.limiter.history], [80, 20, 20])
+        self.assertEqual(self.now, 7)
+        self.assertEqual(callback.call_count, 2)
+
+    def test_outer_errors(self):
+        self.results = [TimeoutError(), error(503), {'a': {'id': 'a'}}]
+        self.assertEqual(gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock()), 1)
+        self.assertEqual(len(self.sent), 3)
+
+    def test_terminal_failure_keeps_success(self):
+        self.results = [{'a': error(403, 'forbidden'), 'b': error(500)},
+                        {'b': {'id': 'b', 'raw': base64.urlsafe_b64encode(b'test'),
+                               'internalDate': '1000'}}]
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        gyb.initializeDB(db, 'test@example.invalid')
+        with tempfile.TemporaryDirectory() as folder, patch.multiple(
+                gyb, create=True, options=SimpleNamespace(local_folder=folder),
+                sqlcur=db.cursor()):
+            with self.assertRaises(SystemExit) as failure:
+                gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read()}, gyb.backup_message, db)
+            self.assertNotEqual(failure.exception.code, 0)
+            db.rollback()
+            self.assertEqual(db.execute('SELECT uid FROM uids').fetchall(), [('b',)])
+            self.assertEqual((Path(folder) / '1970/1/1/b.eml').read_bytes(), b'test')
+        self.assertEqual(self.sent, [['a', 'b'], ['b']])
+
+    def test_exhaustion(self):
+        self.results = [error(403, 'userRateLimitExceeded')] * 10
+        with self.assertRaises(SystemExit):
+            gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock())
+        self.assertEqual(len(self.sent), 10)
+        self.assertEqual(self.now, 62 + 4 * 60 + 4.5)
+
+    def test_missing_or_wrong_response(self):
+        for response in ({}, {'a': {'id': 'b'}}):
+            self.results = [response]
+            with self.assertRaises(SystemExit):
+                gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock())
+
+    def test_disk_error_not_retried(self):
+        self.results = [{'a': {'id': 'a'}}]
+        with self.assertRaises(OSError):
+            gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock(side_effect=OSError()))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_single_request(self):
+        request = read()
+        request.execute = Mock(side_effect=[error(429), {'id': 'a'}])
+        self.assertEqual(gyb.callGAPI(request, None), {'id': 'a'})
+        self.assertEqual(len(self.limiter.history), 2)
+        request.execute = Mock(side_effect=TimeoutError())
+        with self.assertRaises(TimeoutError):
+            gyb.callGAPI(request, None)
+        self.assertEqual(request.execute.call_count, 10)
+
+    def test_large_estimate_batch(self):
+        ids = [str(i) for i in range(100)]
+        self.results = [{key: {'id': key, 'sizeEstimate': 3} for key in ids[i:i+10]}
+                        for i in range(0, 100, 10)]
+        self.gmail.users().messages().get.side_effect = lambda **kw: read(kw['format'])
+        with patch.object(gyb, 'options', SimpleNamespace(batch_size=100, debug=False), create=True), \
+                patch('sys.stdout', new_callable=io.StringIO):
+            sizes = gyb.getSizeOfMessages(ids, self.gmail)
+        self.assertEqual(sizes, dict.fromkeys(ids, 3))
+        self.assertEqual([len(batch) for batch in self.sent], [10] * 10)
+        self.assertEqual(self.now, 45)
+
+    def test_google_client_multipart(self):
+        from googleapiclient.discovery import build
+
+        http = SimpleNamespace(request=Mock(spec=[]))
+        http.request.side_effect = [
+            multipart(('a', 200, {'id': 'a'}),
+                      ('b', 403, {'error': {'errors': [{'reason': 'rateLimitExceeded'}]}})),
+            multipart(('b', 200, {'id': 'b'}))]
+        gmail = build('gmail', 'v1', http=http, static_discovery=True, cache_discovery=False)
+        requests = {key: gmail.users().messages().get(userId='me', id=key, format='raw')
+                    for key in ('a', 'b')}
+        callback = Mock()
+        self.assertEqual(gyb.executeGmailBatch(gmail, requests, callback), 2)
+        self.assertEqual([c for _, c in self.limiter.history], [120, 60])
+        self.assertNotIn('/messages/a?', http.request.call_args.kwargs['body'])
+        self.assertIn('/messages/b?', http.request.call_args.kwargs['body'])
+
+    def test_omitted_format_and_method_costs(self):
+        from googleapiclient.discovery import build
+        gmail = build('gmail', 'v1', http=SimpleNamespace(request=Mock(spec=[])),
+                      static_discovery=True, cache_discovery=False)
+        messages = gmail.users().messages()
+        labels = gmail.users().labels()
+        default = messages.get(userId='me', id='a')
+        self.assertNotIn('format=', default.uri)
+        for request, cost in [
+                (default, 60), (messages.list(userId='me'), 5),
+                (messages.batchDelete(userId='me', body={'ids': ['a']}), 50),
+                (messages.import_(userId='me', body={}), 25),
+                (messages.insert(userId='me', body={}), 25),
+                (labels.list(userId='me'), 1),
+                (labels.create(userId='me', body={}), 5),
+                (labels.delete(userId='me', id='x'), 5)]:
+            self.assertEqual(gyb.gmailCost(request), cost)
+
+    def test_retry_after(self):
+        from email.utils import formatdate
+        first, second = error(429), error(403, 'rateLimitExceeded')
+        first.resp['retry-after'] = '11'
+        second.resp['retry-after'] = formatdate(1090, usegmt=True)
+        self.results = [{'a': first, 'b': second}, {'a': {'id': 'a'}, 'b': {'id': 'b'}}]
+        with patch.object(gyb.time, 'time', return_value=1000):
+            gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read()}, Mock())
+        self.assertEqual(self.now, 90)
+        req = read()
+        req.execute = Mock(side_effect=[first, {'id': 'a'}])
+        gyb.callGAPI(req, None)
+        self.assertEqual(self.now, 104)
+        first.resp['retry-after'] = 'invalid'
+        self.assertEqual(gyb.retryAfter(first), 0)
+
+    def test_capacity_wait(self):
+        self.limiter.acquire(2100)
+        self.limiter.acquire(600)
+        self.assertEqual(self.now, 60)
+        self.limiter.acquire(2400)
+        self.assertEqual(self.now, 120)
+
+    def test_permanent_error(self):
+        req = read()
+        req.execute = Mock(side_effect=error(403, 'forbidden'))
+        with self.assertRaises(SystemExit) as failure:
+            gyb.callGAPI(req, None)
+        self.assertNotEqual(failure.exception.code, 0)
+        req.execute.assert_called_once()
+
+    def test_auth_replay_subset(self):
+        batch = BatchHttpRequest(batch_uri='https://example.invalid/batch')
+        batch.add(read(), request_id='a')
+        batch.add(read('minimal'), request_id='b')
+        batch._execute = Mock()
+
+        def execute():
+            batch._execute(None, ['a', 'b'], batch._requests)
+            batch._execute(None, ['b'], batch._requests)
+
+        batch.execute = execute
+        gyb.executeWithQuota(batch)
+        self.assertEqual([c for _, c in self.limiter.history], [80, 20])
+        self.assertEqual(gyb.active_gmail_cost.get(), 0)
+
+    def test_auth_replay_single(self):
+        req = read()
+        send = gyb._request_with_user_agent(Mock())
+        req.execute = lambda: send(None, _credential_refresh_attempt=1)
+        gyb.executeWithQuota(req)
+        self.assertEqual([c for _, c in self.limiter.history], [60, 60])
+
+    def test_partial_import(self):
+        req = SimpleNamespace(methodId='gmail.users.messages.import', resumable=None)
+        self.results = [{'1': {'id': 'new'}, '2': error(429)}, {'2': {'id': 'other'}}]
+        callback = Mock()
+        gyb.executeGmailBatch(self.gmail, {'1': req, '2': req}, callback, importing=True)
+        self.assertEqual(self.sent, [['1', '2'], ['2']])
+        self.assertEqual([c for _, c in self.limiter.history], [50, 25])
+        self.assertEqual(callback.call_count, 2)
+
+    def cli(self, folder, action, *args):
+        with patch.object(gyb, 'doGYBCheckForUpdates'), \
+                patch.object(gyb, 'buildGAPIServiceObject', return_value=self.gmail), \
+                patch.object(gyb, 'sqlconn', None, create=True), \
+                patch.object(gyb, 'allLabels', {'INBOX': 'INBOX'}), \
+                patch('sys.stdout', new_callable=io.StringIO):
+            try:
+                gyb.main(['--service-account', '--email', 'test@example.invalid',
+                          '--local-folder', folder, '--action', action, *args])
+            finally:
+                if gyb.sqlconn is not None:
+                    gyb.sqlconn.close()
+
+    def messages(self, *ids):
+        service = self.gmail.users().messages()
+        service.list.return_value = SimpleNamespace(
+            methodId='gmail.users.messages.list',
+            execute=lambda: {'messages': [{'id': key} for key in ids]})
+        service.get.side_effect = lambda **kw: read(kw['format'])
+        service.import_.return_value = SimpleNamespace(
+            methodId='gmail.users.messages.import', resumable=None,
+            execute=lambda: {'id': 'created'})
+        return service
+
+    def test_interrupted_backup_resume_and_restore(self):
+        messages = self.messages('a', 'b')
+        a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}
+        b = dict(a, id='b', raw='Yg==')
+        self.results = [{'a': a, 'b': b}, {'b': b}, {'a': {'id': 'a', 'labelIds': []}}]
+        original = gyb.backup_message
+
+        def interrupt(key, response, exception):
+            original(key, response, exception)
+            if key == 'b':
+                raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(gyb, 'backup_message', interrupt), self.assertRaises(KeyboardInterrupt):
+                self.cli(folder, 'backup')
+            self.cli(folder, 'backup')
+            self.assertEqual(self.sent, [['a', 'b'], ['b'], ['a']])
+            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+            try:
+                self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone(), (2,))
+                self.assertEqual(db.execute('SELECT uid FROM uids ORDER BY uid').fetchall(),
+                                 [('a',), ('b',)])
+            finally:
+                db.close()
+            self.assertEqual(len(list(Path(folder).rglob('*.eml'))), 2)
+            self.cli(folder, 'restore')
+            self.cli(folder, 'restore')
+            self.assertEqual(messages.import_.call_count, 2)
+
+    def test_purge_estimate_and_chat(self):
+        messages = self.messages('a')
+        messages.batchDelete.return_value = SimpleNamespace(
+            methodId='gmail.users.messages.batchDelete', execute=lambda: {})
+        self.results = [{'a': {'id': 'a', 'sizeEstimate': 12}},
+                        {'a': {'id': 'a', 'internalDate': '1000', 'threadId': 't',
+                               'payload': {'body': {'data': 'SGk='}}}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'purge')
+            self.cli(folder, 'estimate')
+            self.cli(folder, 'backup-chat')
+            self.assertEqual(len(list(Path(folder).rglob('*.eml'))), 1)
+        self.assertEqual([c for _, c in self.limiter.history], [5, 50, 5, 20, 5, 60])
+
+    def test_two_mboxes(self):
+        self.messages()
+        with tempfile.TemporaryDirectory() as folder:
+            self.results = []
+            for name in ['a.mbox', 'b.mbox']:
+                path = Path(folder) / name
+                path.write_bytes(b'From x Sat Jan  1 00:00:00 2000\nSubject: test\n\nbody\n')
+                import hashlib
+                key = hashlib.md5(f'{path}-1'.encode()).hexdigest()[:25]
+                self.results.append({key: {'id': 'created'}})
+            results = {k: v for part in self.results for k, v in part.items()}
+            self.results = [lambda keys: {k: results[k] for k in keys}] * 2
+            self.cli(folder, 'restore-mbox', '--batch-size', '10', '--strip-labels')
+            self.assertEqual([len(keys) for keys in self.sent], [1, 1])
+            self.assertEqual({keys[0] for keys in self.sent}, set(results))
+
+    def test_repeated_ids_across_pages(self):
+        messages = self.messages()
+        messages.list.return_value.execute = Mock(side_effect=[
+            {'messages': [{'id': 'a'}], 'nextPageToken': 'next'},
+            {'messages': [{'id': 'a'}, {'id': 'b'}]}])
+        self.results = [{key: {'id': key, 'internalDate': '1000', 'raw': 'YQ=='}}
+                        for key in ['a', 'b']]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup', '--batch-size', '1')
+        self.assertEqual(self.sent, [['a'], ['b']])
+        self.assertEqual([c for _, c in self.limiter.history], [5, 5, 60, 60])
+
+    def test_ambiguous_import(self):
+        service = self.messages()
+        req = service.import_.return_value
+        req.execute = Mock(side_effect=TimeoutError())
+        with self.assertRaises(TimeoutError):
+            gyb.callGAPI(service, 'import_')
+        req.execute.assert_called_once()
+        self.results = [TimeoutError()]
+        with self.assertRaises(SystemExit):
+            gyb.executeGmailBatch(self.gmail, {'1': req}, Mock(), importing=True)
+        self.assertEqual(self.sent, [['1']])
+
+    def test_oversized_import(self):
+        req = self.messages().import_.return_value
+        requests = {str(i): req for i in range(100)}
+        self.results = [lambda keys: {k: {'id': 'new' + k} for k in keys}] * 2
+        count = gyb.executeGmailBatch(self.gmail, requests, Mock(), importing=True)
+        self.assertEqual(count, 100)
+        self.assertEqual([len(keys) for keys in self.sent], [50, 50])
+        self.assertEqual(self.now, 60)
+
+    def test_bad_payload_preserves_prior_commit(self):
+        self.messages('a', 'b')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='},
+                         'b': {'id': 'b', 'internalDate': '1000', 'raw': ''}}]
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                self.cli(folder, 'backup')
+            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+            try:
+                self.assertEqual(db.execute('SELECT uid FROM uids').fetchall(), [('a',)])
+            finally:
+                db.close()
+
+    def test_single_import_reuses_session(self):
+        service = self.messages()
+        req = service.import_.return_value
+        req.execute = Mock(side_effect=[error(429), {'id': 'new'}])
+        self.assertEqual(gyb.callGAPI(service, 'import_'), {'id': 'new'})
+        service.import_.assert_called_once()
+        self.assertEqual([c for _, c in self.limiter.history], [25, 25])
+
+    def test_repair_missing_file_preserves_restore_identity(self):
+        for action in ('backup', 'backup-chat'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as folder:
+                messages = self.messages('a')
+                a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==',
+                     'threadId': 't', 'payload': {'body': {'data': 'SGk='}}}
+                self.results = [{'a': a}, {'a': a}]
+                self.cli(folder, action)
+                path = next(Path(folder).rglob('*.eml'))
+                path.unlink()
+                self.cli(folder, action)
+                db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+                try:
+                    self.assertEqual(db.execute('SELECT message_num FROM messages').fetchall(), [(1,)])
+                    self.assertEqual(db.execute('SELECT * FROM uids').fetchall(), [(1, 'a')])
+                finally:
+                    db.close()
+                self.cli(folder, 'restore')
+                self.assertEqual(messages.import_.call_count, 1)
+                messages.import_.reset_mock()
+
+    def test_failed_repair_is_not_mistaken_for_success(self):
+        self.messages('a')
+        a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}
+        self.results = [{'a': a}] * 3
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            path = next(Path(folder).rglob('*.eml'))
+            path.unlink()
+            with patch.object(gyb.os, 'replace', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    self.cli(folder, 'backup')
+            self.assertFalse(path.exists())
+            self.assertFalse(list(path.parent.iterdir()))
+            self.cli(folder, 'backup')
+            self.assertEqual(path.read_bytes(), b'a')
+
+    def test_empty_file_needs_repair(self):
+        self.messages('a')
+        a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}
+        self.results = [{'a': a}] * 2
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            path = next(Path(folder).rglob('*.eml'))
+            path.write_bytes(b'')
+            self.cli(folder, 'backup')
+            self.assertEqual(path.read_bytes(), b'a')
+
+    def test_incomplete_multipart_keeps_import_success(self):
+        gmail, http = offline_gmail(multipart(('a', 200, {'id': 'imported'})))
+        requests = {k: gmail.users().messages().import_(userId='me', body={}) for k in 'ab'}
+        saved = Mock()
+        with self.assertRaises(SystemExit) as failure:
+            gyb.executeGmailBatch(gmail, requests, saved, importing=True)
+        self.assertNotEqual(failure.exception.code, 0)
+        saved.assert_called_once_with('a', {'id': 'imported'}, None)
+        http.request.assert_called_once()
+
+    def test_real_auth_replay_failure_does_not_resend_success(self):
+        gmail, http = offline_gmail(
+            multipart(('a', 200, {'id': 'a'}), ('b', 401, {})),
+            (Response({'status': '503'}), b'{}'),
+            multipart(('b', 200, {'id': 'b'})))
+        requests = {k: gmail.users().messages().get(userId='me', id=k) for k in 'ab'}
+        saved = Mock()
+        self.assertEqual(gyb.executeGmailBatch(gmail, requests, saved), 2)
+        self.assertEqual([c.args[0] for c in saved.call_args_list], ['a', 'b'])
+        self.assertEqual([c for _, c in self.limiter.history], [120, 60, 60])
+        for call in http.request.call_args_list[1:]:
+            self.assertNotIn('/messages/a?', call.kwargs['body'])
+
+    def test_outer_gateway_failure_does_not_replay_imports(self):
+        gmail, http = offline_gmail((Response({'status': '504'}), b'{}'))
+        req = gmail.users().messages().import_(userId='me', body={})
+        with self.assertRaises(SystemExit):
+            gyb.executeGmailBatch(gmail, {'a': req}, Mock(), importing=True)
+        http.request.assert_called_once()
+
+    def test_batch_releases_response_buffers(self):
+        import gc
+        import weakref
+        gmail, _ = offline_gmail(multipart(('a', 200, {'id': 'a'})))
+        batch = gmail.new_batch_http_request()
+        batch.add(gmail.users().messages().get(userId='me', id='a'), request_id='a')
+        ref = weakref.ref(batch)
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            gyb.executeWithQuota(batch)
+            del batch
+            self.assertIsNone(ref())
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_import_resumes_correct_byte_range(self):
+        gmail, http = offline_gmail(
+            (Response({'status': '200', 'location': 'https://example.invalid/session'}), b''),
+            (Response({'status': '308', 'range': 'bytes=0-2'}), b''),
+            (Response({'status': '200'}), b'{"id":"new"}'))
+        self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000',
+                               'raw': base64.urlsafe_b64encode(b'0123456789')}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            self.gmail = gmail
+            self.cli(folder, 'restore')
+        last = http.request.call_args.kwargs
+        self.assertEqual(last['headers']['Content-Range'], 'bytes 3-9/10')
+        self.assertEqual(last['headers']['Content-Length'], '7')
+        self.assertEqual([c for _, c in self.limiter.history], [5, 60, 25, 25, 25])
+
+    def test_resumable_import_checks_after_lost_ack(self):
+        gmail, http = offline_gmail(
+            (Response({'status': '200', 'location': 'https://example.invalid/session'}), b''),
+            TimeoutError(),
+            (Response({'status': '200'}), b'{"id":"already-saved"}'))
+        media = gyb.MediaIoBaseUpload(io.BytesIO(b'abc'), mimetype='message/rfc822',
+                                      resumable=True)
+        result = gyb.callGAPI(gmail.users().messages(), 'import_', userId='me',
+                              body={}, media_body=media)
+        self.assertEqual(result, {'id': 'already-saved'})
+        self.assertEqual(http.request.call_args.kwargs['headers']['Content-Range'], 'bytes */3')
+        self.assertEqual([c for _, c in self.limiter.history], [25, 25, 25])
+
+    def test_stalled_resumable_upload_is_bounded(self):
+        gmail, http = offline_gmail(
+            (Response({'status': '200', 'location': 'https://example.invalid/session'}), b''),
+            *[(Response({'status': '308'}), b'')] * (gyb.MAX_ATTEMPTS + 1))
+        media = gyb.MediaIoBaseUpload(io.BytesIO(b'abc'), mimetype='message/rfc822',
+                                      resumable=True)
+        with self.assertRaises(OSError):
+            gyb.callGAPI(gmail.users().messages(), 'import_', userId='me',
+                         body={}, media_body=media)
+        self.assertEqual(http.request.call_count, gyb.MAX_ATTEMPTS + 1)
+
+    def test_invalid_first_message_keeps_later_success(self):
+        self.messages('a', 'b')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': '!!!!'},
+                         'b': {'id': 'b', 'internalDate': '1000', 'raw': 'Yg=='}}]
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                self.cli(folder, 'backup')
+            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+            try:
+                self.assertEqual(db.execute('SELECT uid FROM uids').fetchall(), [('b',)])
+            finally:
+                db.close()
+            self.assertEqual(next(Path(folder).rglob('*.eml')).read_bytes(), b'b')
+
+    def test_corrupt_chat_cannot_be_checkpointed(self):
+        self.messages('a')
+        for data in ('!!!!', ''):
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as folder:
+                self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'threadId': 't',
+                                       'payload': {'body': {'data': data}}}}]
+                with self.assertRaises(ValueError):
+                    self.cli(folder, 'backup-chat')
+                self.assertFalse(list(Path(folder).rglob('*.eml')))
+
+    def test_error_logging_omits_request_uri(self):
+        gmail, _ = offline_gmail((Response({'status': '403'}),
+                                  b'{"error":{"message":"Denied","errors":[{"reason":"forbidden"}]}}'))
+        with patch('sys.stderr', new_callable=io.StringIO) as output, self.assertRaises(SystemExit):
+            gyb.callGAPI(gmail.users().messages(), 'list', userId='me', q='private-search')
+        self.assertIn('forbidden', output.getvalue())
+        self.assertNotIn('private-search', output.getvalue())
+
+    def test_structured_rate_limits(self):
+        for detail in [
+                {'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                              'reason': 'RATE_LIMIT_EXCEEDED'}]},
+                {'errors': [{'reason': 'forbidden'}, {'reason': 'userRateLimitExceeded'}]}]:
+            with self.subTest(detail=detail):
+                response = HttpError(Response({'status': '403'}), json.dumps({'error': detail}).encode())
+                self.assertTrue(gyb.transient(response))
+        self.assertFalse(gyb.transient(error(403, 'dailyLimitExceeded')))
+
+    def test_quota_cooldown_before_nested_label_lookup(self):
+        failure = error(429)
+        failure.resp['retry-after'] = '90'
+        self.results = [{'a': {'id': 'a'}, 'b': failure}, {'b': {'id': 'b'}}]
+        dispatched = []
+
+        def save(key, response, exception):
+            if key == 'a':
+                labels = SimpleNamespace(methodId='gmail.users.labels.list',
+                                         execute=lambda: dispatched.append(self.now))
+                gyb.callGAPI(labels, None)
+
+        gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read()}, save)
+        self.assertEqual(dispatched, [90])
+        self.assertLess(self.now, 100)
+
+    def test_truncated_read_retries_only_the_read(self):
+        self.results = [gyb.IncompleteRead(b'partial'), {'a': {'id': 'a'}}]
+        self.assertEqual(gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock()), 1)
+        self.assertEqual([c for _, c in self.limiter.history], [60, 60])
+
+    def test_malformed_multipart_retains_confirmed_import(self):
+        headers, body = multipart(('a', 200, {'id': 'new'}), ('b', 200, {'id': 'other'}))
+        for replacement in (b'Content-ID: invalid', b'X-Missing: true'):
+            with self.subTest(header=replacement):
+                bad = body.replace(b'Content-ID: <response-test + b>', replacement)
+                gmail, http = offline_gmail((headers, bad))
+                requests = {k: gmail.users().messages().import_(userId='me', body={})
+                            for k in 'ab'}
+                saved = Mock()
+                with self.assertRaises(SystemExit) as failure:
+                    gyb.executeGmailBatch(gmail, requests, saved, importing=True)
+                self.assertNotEqual(failure.exception.code, 0)
+                saved.assert_called_once_with('a', {'id': 'new'}, None)
+                http.request.assert_called_once()
+
+    def test_conflicted_label_creation_is_verified_before_import(self):
+        for exists in (True, False):
+            with self.subTest(exists=exists):
+                labels = [{'name': 'Required', 'id': 'Label_123', 'type': 'user'}] if exists else []
+                gmail, http = offline_gmail(
+                    (Response({'status': '409'}), b'{"error":{"errors":[{"reason":"aborted"}]}}'),
+                    (Response({'status': '200'}), json.dumps({'labels': labels}).encode()))
+                with patch.multiple(gyb, create=True, gmail=gmail, allLabels={'INBOX': 'INBOX'},
+                                    options=SimpleNamespace(debug=False)), \
+                        patch('sys.stdout', new_callable=io.StringIO):
+                    if exists:
+                        self.assertEqual(gyb.labelsToLabelIds(['Required']), ['Label_123'])
+                    else:
+                        with self.assertRaises(SystemExit) as failure:
+                            gyb.labelsToLabelIds(['Required'])
+                        self.assertNotEqual(failure.exception.code, 0)
+                self.assertEqual(http.request.call_count, 2)
+        self.assertEqual([cost for _, cost in self.limiter.history], [5, 1, 5, 1])

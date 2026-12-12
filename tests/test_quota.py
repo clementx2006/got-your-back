@@ -9,7 +9,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 from googleapiclient.errors import HttpError
-from googleapiclient.http import BatchHttpRequest
 from httplib2 import Response
 
 import gyb
@@ -42,12 +41,16 @@ def offline_gmail(*responses):
     return gmail, http
 
 
+requires_multipart = unittest.skipUnless(gyb.BATCH_CLIENT_VERIFIED, 'Client uses individual requests')
+
+
 class QuotaTests(unittest.TestCase):
     def setUp(self):
         self.now = 0
         self.limiter = gyb.GmailLimiter()
         for replacement in (
             patch.object(gyb, 'gmail_limiter', self.limiter),
+            patch.object(gyb, 'BATCH_CLIENT_VERIFIED', True),
             patch.object(gyb.time, 'monotonic', lambda: self.now),
             patch.object(gyb.time, 'sleep', self.sleep),
             patch.object(gyb.random, 'randint', return_value=500),
@@ -63,21 +66,32 @@ class QuotaTests(unittest.TestCase):
         self.now += seconds
 
     def batch(self):
-        batch = BatchHttpRequest(batch_uri='https://example.invalid/batch')
+        callbacks = {}
+        parts = {}
+        batch = SimpleNamespace(_responses={})
+
+        def add(request, request_id, callback):
+            callbacks[request_id] = callback
+            parts[request_id] = request
 
         def execute():
-            self.sent.append(list(batch._order))
+            batch._execute(None, list(parts), parts)
+
+        def dispatch(http, order, requests):
+            self.sent.append(list(order))
             result = self.results.pop(0)
             if isinstance(result, Exception):
                 raise result
             if callable(result):
-                result = result(batch._order)
+                result = result(order)
             for key, value in result.items():
                 if isinstance(value, Exception):
-                    batch._callbacks[key](key, None, value)
+                    callbacks[key](key, None, value)
                 else:
-                    batch._callbacks[key](key, value, None)
+                    callbacks[key](key, value, None)
 
+        batch.add = add
+        batch._execute = dispatch
         batch.execute = execute
         return batch
 
@@ -101,7 +115,7 @@ class QuotaTests(unittest.TestCase):
         self.results = [{'a': {'id': 'a'}, 'b': error(403, 'rateLimitExceeded')},
                         {'b': error(429)}, {'b': {'id': 'b'}}]
         callback = Mock()
-        count = gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read('minimal')}, callback)
+        count = gyb.executeReadBatch(self.gmail, {'a': read(), 'b': read('minimal')}, callback)
         self.assertEqual(count, 2)
         self.assertEqual(self.sent, [['a', 'b'], ['b'], ['b']])
         self.assertEqual([c for _, c in self.limiter.history], [80, 20, 20])
@@ -110,7 +124,7 @@ class QuotaTests(unittest.TestCase):
 
     def test_outer_errors(self):
         self.results = [TimeoutError(), error(503), {'a': {'id': 'a'}}]
-        self.assertEqual(gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock()), 1)
+        self.assertEqual(gyb.executeReadBatch(self.gmail, {'a': read()}, Mock()), 1)
         self.assertEqual(len(self.sent), 3)
 
     def test_terminal_failure_keeps_success(self):
@@ -124,7 +138,7 @@ class QuotaTests(unittest.TestCase):
                 gyb, create=True, options=SimpleNamespace(local_folder=folder),
                 sqlcur=db.cursor()):
             with self.assertRaises(SystemExit) as failure:
-                gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read()}, gyb.backup_message, db)
+                gyb.executeReadBatch(self.gmail, {'a': read(), 'b': read()}, gyb.backup_message, db)
             self.assertNotEqual(failure.exception.code, 0)
             db.rollback()
             self.assertEqual(db.execute('SELECT uid FROM uids').fetchall(), [('b',)])
@@ -134,7 +148,7 @@ class QuotaTests(unittest.TestCase):
     def test_exhaustion(self):
         self.results = [error(403, 'userRateLimitExceeded')] * 10
         with self.assertRaises(SystemExit):
-            gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock())
+            gyb.executeReadBatch(self.gmail, {'a': read()}, Mock())
         self.assertEqual(len(self.sent), 10)
         self.assertEqual(self.now, 62 + 4 * 60 + 4.5)
 
@@ -142,12 +156,12 @@ class QuotaTests(unittest.TestCase):
         for response in ({}, {'a': {'id': 'b'}}):
             self.results = [response]
             with self.assertRaises(SystemExit):
-                gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock())
+                gyb.executeReadBatch(self.gmail, {'a': read()}, Mock())
 
     def test_disk_error_not_retried(self):
         self.results = [{'a': {'id': 'a'}}]
         with self.assertRaises(OSError):
-            gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock(side_effect=OSError()))
+            gyb.executeReadBatch(self.gmail, {'a': read()}, Mock(side_effect=OSError()))
         self.assertEqual(len(self.sent), 1)
 
     def test_single_request(self):
@@ -172,6 +186,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual([len(batch) for batch in self.sent], [10] * 10)
         self.assertEqual(self.now, 45)
 
+    @requires_multipart
     def test_google_client_multipart(self):
         from googleapiclient.discovery import build
 
@@ -184,7 +199,7 @@ class QuotaTests(unittest.TestCase):
         requests = {key: gmail.users().messages().get(userId='me', id=key, format='raw')
                     for key in ('a', 'b')}
         callback = Mock()
-        self.assertEqual(gyb.executeGmailBatch(gmail, requests, callback), 2)
+        self.assertEqual(gyb.executeReadBatch(gmail, requests, callback), 2)
         self.assertEqual([c for _, c in self.limiter.history], [120, 60])
         self.assertNotIn('/messages/a?', http.request.call_args.kwargs['body'])
         self.assertIn('/messages/b?', http.request.call_args.kwargs['body'])
@@ -214,7 +229,7 @@ class QuotaTests(unittest.TestCase):
         second.resp['retry-after'] = formatdate(1090, usegmt=True)
         self.results = [{'a': first, 'b': second}, {'a': {'id': 'a'}, 'b': {'id': 'b'}}]
         with patch.object(gyb.time, 'time', return_value=1000):
-            gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read()}, Mock())
+            gyb.executeReadBatch(self.gmail, {'a': read(), 'b': read()}, Mock())
         self.assertEqual(self.now, 90)
         req = read()
         req.execute = Mock(side_effect=[first, {'id': 'a'}])
@@ -238,33 +253,37 @@ class QuotaTests(unittest.TestCase):
         self.assertNotEqual(failure.exception.code, 0)
         req.execute.assert_called_once()
 
+    @requires_multipart
     def test_auth_replay_subset(self):
-        batch = BatchHttpRequest(batch_uri='https://example.invalid/batch')
-        batch.add(read(), request_id='a')
-        batch.add(read('minimal'), request_id='b')
-        batch._execute = Mock()
-
-        def execute():
-            batch._execute(None, ['a', 'b'], batch._requests)
-            batch._execute(None, ['b'], batch._requests)
-
-        batch.execute = execute
-        gyb.executeWithQuota(batch)
+        gmail, _ = offline_gmail(
+            multipart(('a', 200, {'id': 'a'}), ('b', 401, {})),
+            multipart(('b', 200, {'id': 'b'})))
+        service = gmail.users().messages()
+        requests = {'a': service.get(userId='me', id='a'),
+                    'b': service.get(userId='me', id='b', format='minimal')}
+        gyb.executeReadBatch(gmail, requests, Mock())
         self.assertEqual([c for _, c in self.limiter.history], [80, 20])
         self.assertEqual(gyb.active_gmail_cost.get(), 0)
 
     def test_auth_replay_single(self):
+        # A synthetic transport and mock token provider exercise the real
+        # AuthorizedHttp re-entry path without reading local credentials.
+        provider = Mock()
+        http = Mock()
+        http.request.side_effect = [(Response({'status': '401'}), b''),
+                                    (Response({'status': '200'}), b'{}')]
+        authorized = gyb.google_auth_httplib2.AuthorizedHttp(provider, http=http)
         req = read()
-        send = gyb._request_with_user_agent(Mock())
-        req.execute = lambda: send(None, _credential_refresh_attempt=1)
+        req.execute = lambda: authorized.request('https://example.invalid')
         gyb.executeWithQuota(req)
+        self.assertEqual(http.request.call_count, 2)
         self.assertEqual([c for _, c in self.limiter.history], [60, 60])
 
     def test_partial_import(self):
         req = SimpleNamespace(methodId='gmail.users.messages.import', resumable=None)
         self.results = [{'1': {'id': 'new'}, '2': error(429)}, {'2': {'id': 'other'}}]
-        callback = Mock()
-        gyb.executeGmailBatch(self.gmail, {'1': req, '2': req}, callback, importing=True)
+        with patch.object(gyb, 'restored_message') as callback:
+            gyb.executeImportBatch(self.gmail, {'1': req, '2': req})
         self.assertEqual(self.sent, [['1', '2'], ['2']])
         self.assertEqual([c for _, c in self.limiter.history], [50, 25])
         self.assertEqual(callback.call_count, 2)
@@ -373,15 +392,16 @@ class QuotaTests(unittest.TestCase):
         req.execute.assert_called_once()
         self.results = [TimeoutError()]
         with self.assertRaises(SystemExit):
-            gyb.executeGmailBatch(self.gmail, {'1': req}, Mock(), importing=True)
+            gyb.executeImportBatch(self.gmail, {'1': req})
         self.assertEqual(self.sent, [['1']])
 
     def test_oversized_import(self):
         req = self.messages().import_.return_value
         requests = {str(i): req for i in range(100)}
         self.results = [lambda keys: {k: {'id': 'new' + k} for k in keys}] * 2
-        count = gyb.executeGmailBatch(self.gmail, requests, Mock(), importing=True)
-        self.assertEqual(count, 100)
+        with patch.object(gyb, 'restored_message') as saved:
+            gyb.executeImportBatch(self.gmail, requests)
+        self.assertEqual(saved.call_count, 100)
         self.assertEqual([len(keys) for keys in self.sent], [50, 50])
         self.assertEqual(self.now, 60)
 
@@ -454,16 +474,17 @@ class QuotaTests(unittest.TestCase):
             self.cli(folder, 'backup')
             self.assertEqual(path.read_bytes(), b'a')
 
+    @requires_multipart
     def test_incomplete_multipart_keeps_import_success(self):
         gmail, http = offline_gmail(multipart(('a', 200, {'id': 'imported'})))
         requests = {k: gmail.users().messages().import_(userId='me', body={}) for k in 'ab'}
-        saved = Mock()
-        with self.assertRaises(SystemExit) as failure:
-            gyb.executeGmailBatch(gmail, requests, saved, importing=True)
+        with patch.object(gyb, 'restored_message') as saved, self.assertRaises(SystemExit) as failure:
+            gyb.executeImportBatch(gmail, requests)
         self.assertNotEqual(failure.exception.code, 0)
         saved.assert_called_once_with('a', {'id': 'imported'}, None)
         http.request.assert_called_once()
 
+    @requires_multipart
     def test_real_auth_replay_failure_does_not_resend_success(self):
         gmail, http = offline_gmail(
             multipart(('a', 200, {'id': 'a'}), ('b', 401, {})),
@@ -471,32 +492,40 @@ class QuotaTests(unittest.TestCase):
             multipart(('b', 200, {'id': 'b'})))
         requests = {k: gmail.users().messages().get(userId='me', id=k) for k in 'ab'}
         saved = Mock()
-        self.assertEqual(gyb.executeGmailBatch(gmail, requests, saved), 2)
+        self.assertEqual(gyb.executeReadBatch(gmail, requests, saved), 2)
         self.assertEqual([c.args[0] for c in saved.call_args_list], ['a', 'b'])
         self.assertEqual([c for _, c in self.limiter.history], [120, 60, 60])
         for call in http.request.call_args_list[1:]:
             self.assertNotIn('/messages/a?', call.kwargs['body'])
 
+    @requires_multipart
     def test_outer_gateway_failure_does_not_replay_imports(self):
         gmail, http = offline_gmail((Response({'status': '504'}), b'{}'))
         req = gmail.users().messages().import_(userId='me', body={})
         with self.assertRaises(SystemExit):
-            gyb.executeGmailBatch(gmail, {'a': req}, Mock(), importing=True)
+            gyb.executeImportBatch(gmail, {'a': req})
         http.request.assert_called_once()
 
+    @requires_multipart
     def test_batch_releases_response_buffers(self):
         import gc
         import weakref
         gmail, _ = offline_gmail(multipart(('a', 200, {'id': 'a'})))
-        batch = gmail.new_batch_http_request()
-        batch.add(gmail.users().messages().get(userId='me', id='a'), request_id='a')
-        ref = weakref.ref(batch)
+        factory = gmail.new_batch_http_request
+        refs = []
+
+        def tracked():
+            batch = factory()
+            refs.append(weakref.ref(batch))
+            return batch
+
+        gmail.new_batch_http_request = tracked
+        requests = {'a': gmail.users().messages().get(userId='me', id='a')}
         enabled = gc.isenabled()
         gc.disable()
         try:
-            gyb.executeWithQuota(batch)
-            del batch
-            self.assertIsNone(ref())
+            gyb.executeReadBatch(gmail, requests, Mock())
+            self.assertIsNone(refs[0]())
         finally:
             if enabled:
                 gc.enable()
@@ -596,15 +625,16 @@ class QuotaTests(unittest.TestCase):
                                          execute=lambda: dispatched.append(self.now))
                 gyb.callGAPI(labels, None)
 
-        gyb.executeGmailBatch(self.gmail, {'a': read(), 'b': read()}, save)
+        gyb.executeReadBatch(self.gmail, {'a': read(), 'b': read()}, save)
         self.assertEqual(dispatched, [90])
         self.assertLess(self.now, 100)
 
     def test_truncated_read_retries_only_the_read(self):
         self.results = [gyb.IncompleteRead(b'partial'), {'a': {'id': 'a'}}]
-        self.assertEqual(gyb.executeGmailBatch(self.gmail, {'a': read()}, Mock()), 1)
+        self.assertEqual(gyb.executeReadBatch(self.gmail, {'a': read()}, Mock()), 1)
         self.assertEqual([c for _, c in self.limiter.history], [60, 60])
 
+    @requires_multipart
     def test_malformed_multipart_retains_confirmed_import(self):
         headers, body = multipart(('a', 200, {'id': 'new'}), ('b', 200, {'id': 'other'}))
         for replacement in (b'Content-ID: invalid', b'X-Missing: true'):
@@ -613,9 +643,8 @@ class QuotaTests(unittest.TestCase):
                 gmail, http = offline_gmail((headers, bad))
                 requests = {k: gmail.users().messages().import_(userId='me', body={})
                             for k in 'ab'}
-                saved = Mock()
-                with self.assertRaises(SystemExit) as failure:
-                    gyb.executeGmailBatch(gmail, requests, saved, importing=True)
+                with patch.object(gyb, 'restored_message') as saved, self.assertRaises(SystemExit) as failure:
+                    gyb.executeImportBatch(gmail, requests)
                 self.assertNotEqual(failure.exception.code, 0)
                 saved.assert_called_once_with('a', {'id': 'new'}, None)
                 http.request.assert_called_once()
@@ -638,3 +667,135 @@ class QuotaTests(unittest.TestCase):
                         self.assertNotEqual(failure.exception.code, 0)
                 self.assertEqual(http.request.call_count, 2)
         self.assertEqual([cost for _, cost in self.limiter.history], [5, 1, 5, 1])
+
+    def test_ambiguous_item_is_never_replayed(self):
+        for status in (408, 500, 502, 503, 504):
+            with self.subTest(status=status):
+                req = self.messages().import_.return_value
+                self.results = [{'1': error(status), '2': {'id': 'saved'}},
+                                {'1': {'id': 'duplicate'}}]
+                self.sent.clear()
+                with patch.object(gyb, 'restored_message') as saved, self.assertRaises(SystemExit) as failure:
+                    gyb.executeImportBatch(self.gmail, {'1': req, '2': req})
+                self.assertNotEqual(failure.exception.code, 0)
+                self.assertEqual(self.sent, [['1', '2']])
+                saved.assert_called_once_with('2', {'id': 'saved'}, None)
+
+    def test_non_resumable_ambiguous_write_is_never_replayed(self):
+        for method in ('import', 'insert'):
+            for status in (408, 500, 503, 504):
+                with self.subTest(method=method, status=status):
+                    req = SimpleNamespace(methodId='gmail.users.messages.' + method, resumable=None,
+                                          execute=Mock(side_effect=[error(status), {'id': 'duplicate'}]))
+                    with self.assertRaises(SystemExit) as failure:
+                        gyb.callGAPI(req, None, retry_reasons=[status])
+                    self.assertNotEqual(failure.exception.code, 0)
+                    req.execute.assert_called_once()
+
+    def test_refresh_omitted_labels_clears_only_that_message(self):
+        self.messages('a', 'b')
+        initial = {'raw': 'YQ==', 'internalDate': '1000', 'labelIds': ['INBOX']}
+        self.results = [{'a': dict(initial, id='a'), 'b': dict(initial, id='b')},
+                        {'a': {'id': 'a'}, 'b': error(429)},
+                        {'b': {'id': 'b', 'labelIds': ['INBOX']}}]
+        with tempfile.TemporaryDirectory() as folder, patch.object(gyb, 'allLabelIds', {'INBOX': 'INBOX'}):
+            self.cli(folder, 'backup')
+            self.cli(folder, 'backup')
+            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+            try:
+                self.assertEqual(db.execute('SELECT uid, label FROM uids JOIN labels USING (message_num)').fetchall(),
+                                 [('b', 'INBOX')])
+            finally:
+                db.close()
+        self.assertEqual(self.sent, [['a', 'b'], ['a', 'b'], ['b']])
+
+    def test_read_retry_policy_refuses_writes(self):
+        request = self.messages().import_.return_value
+        with self.assertRaises(ValueError):
+            gyb.executeReadBatch(self.gmail, {'a': request}, Mock())
+        self.gmail.new_batch_http_request.assert_not_called()
+
+    @patch.object(gyb, 'BATCH_CLIENT_VERIFIED', False)
+    def test_public_client_fallback_saves_each_read_before_next_dispatch(self):
+        gmail, http = offline_gmail(
+            (Response({'status': '200'}), b'{"id": "a"}'),
+            (Response({'status': '429', 'retry-after': '12'}), b'{}'),
+            (Response({'status': '200'}), b'{"id": "b"}'))
+        gmail.new_batch_http_request = Mock(side_effect=AssertionError('unexpected batch'))
+        requests = {k: gmail.users().messages().get(userId='me', id=k, format=fmt)
+                    for k, fmt in [('a', 'raw'), ('b', 'minimal')]}
+        saved = []
+
+        def save(key, response, exception):
+            saved.append((key, http.request.call_count, self.now))
+
+        self.assertEqual(gyb.executeReadBatch(gmail, requests, save), 2)
+        self.assertEqual(saved, [('a', 1, 0), ('b', 3, 13.5)])
+        self.assertEqual([c for _, c in self.limiter.history], [60, 20, 20])
+
+    @patch.object(gyb, 'BATCH_CLIENT_VERIFIED', False)
+    def test_public_client_fallback_import_does_not_replay(self):
+        gmail, http = offline_gmail(
+            (Response({'status': '200'}), b'{"id": "confirmed"}'),
+            (Response({'status': '503'}), b'{}'))
+        requests = {k: gmail.users().messages().import_(userId='me', body={}) for k in 'ab'}
+        with patch.object(gyb, 'restored_message') as saved, self.assertRaises(SystemExit):
+            gyb.executeImportBatch(gmail, requests)
+        saved.assert_called_once_with('a', {'id': 'confirmed'}, None)
+        self.assertEqual(http.request.call_count, 2)
+        self.assertEqual([cost for _, cost in self.limiter.history], [25, 25])
+
+    def test_failed_refresh_preserves_previous_labels(self):
+        for failure in (error(403, 'forbidden'), {'id': 'other'}, {'id': 'a', 'labelIds': None}):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(gyb, 'allLabelIds', {'INBOX': 'INBOX'}):
+                self.messages('a')
+                self.results = [{'a': {'id': 'a', 'raw': 'YQ==', 'internalDate': '1000',
+                                       'labelIds': ['INBOX']}}, {'a': failure}]
+                self.cli(folder, 'backup')
+                with self.assertRaises((SystemExit, ValueError)):
+                    self.cli(folder, 'backup')
+                db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+                try:
+                    self.assertEqual(db.execute('SELECT label FROM labels').fetchall(), [('INBOX',)])
+                finally:
+                    db.close()
+
+    def test_backup_progress_counts_saved_messages(self):
+        self.messages('a', 'b', 'c')
+        self.results = [{'a': {'id': 'a', 'raw': 'YQ==', 'internalDate': '1000'},
+                         'b': {'id': 'b', 'labelIds': ['CHAT']}, 'c': error(503)},
+                        {'c': {'id': 'c', 'raw': 'Yw==', 'internalDate': '1000'}}]
+        with tempfile.TemporaryDirectory() as folder, patch.object(gyb, 'rewrite_line') as report:
+            self.cli(folder, 'backup')
+            self.assertEqual(len(list(Path(folder).rglob('*.eml'))), 2)
+        progress = [call.args[0] for call in report.call_args_list if call.args[0].startswith('backed up')]
+        self.assertEqual(progress, ['backed up 2 of 3 messages'])
+
+    def test_estimate_counts_unique_successful_reads(self):
+        self.messages('a', 'a', 'b')
+        self.results = [{'a': {'id': 'a', 'sizeEstimate': 10}, 'b': error(429)},
+                        {'b': {'id': 'b', 'sizeEstimate': 20}}]
+        with tempfile.TemporaryDirectory() as folder, patch.object(gyb, 'rewrite_line') as report:
+            self.cli(folder, 'estimate')
+        report.assert_called_with('Estimated size 30.00b 2/2 messages')
+        self.assertEqual(self.sent, [['a', 'b'], ['b']])
+
+    def test_restore_checkpoints_only_confirmed_sibling_after_503(self):
+        self.messages('a', 'b')
+        self.results = [{'a': {'id': 'a', 'raw': 'YQ==', 'internalDate': '2000'},
+                         'b': {'id': 'b', 'raw': 'Yg==', 'internalDate': '1000'}},
+                        {'1': error(503), '2': {'id': 'confirmed'}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            with self.assertRaises(SystemExit) as failure:
+                self.cli(folder, 'restore', '--batch-size', '2')
+            self.assertIn('before resuming', str(failure.exception))
+            db = sqlite3.connect(Path(folder) / 'test@example.invalid-restored.sqlite')
+            try:
+                self.assertEqual(db.execute('SELECT message_num FROM restored_messages').fetchall(),
+                                 [(2,)])
+            finally:
+                db.close()
+        self.assertEqual(self.sent, [['a', 'b'], ['1', '2']])
+        self.assertEqual([cost for _, cost in self.limiter.history], [5, 120, 50])

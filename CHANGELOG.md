@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.97+cx.2 (unreleased)
+## 1.97+cx.2 (2026-12-13)
 
 Configurable Gmail quota and performance controls, building on cx.1.
 
@@ -54,6 +54,11 @@ local code signature, version consistency and command-line help
 verification. All 88 offline regression tests passed after the
 version bump. The uncompressed application occupies approximately
 40 MB.
+
+Fresh installation and upgrade from the published cx.1 release
+passed using the local archive installer. SHA-256 verification
+confirmed preservation of test user files. Installer rollback
+directory cleanup also passed.
 
 The application is ad hoc signed, not Apple-notarised.
 

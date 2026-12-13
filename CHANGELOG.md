@@ -1,0 +1,71 @@
+# Changelog
+
+## 1.97+cx.1 (unreleased)
+
+First independent clementx2006 build based on GAM-team GYB 1.97.
+The quota and integrity changes below were merged at
+[`7b138b9`](https://github.com/clementx2006/got-your-back/commit/7b138b9b565133a70a7c66bc685f88e1549bad63).
+
+### Gmail quota and retries
+
+- Pace dispatches against a rolling **2,400 units per minute** budget per
+  process. Account for each request in a batch, retries and authentication
+  replays. Charge 60 units for raw or full message reads and 20 for minimal
+  or metadata reads.
+- Respect quota cooldowns and retry eligible failed reads with bounded
+  backoff. Keep successful items when other parts of a batch fail. Separate
+  read retries from write recovery to avoid blindly repeating imports.
+
+### Backup integrity
+
+- Deduplicate message IDs, verify response IDs and validate payloads before
+  saving. Write to a temporary file beside the destination, flush and sync it,
+  then replace the destination atomically. Commit each successful message.
+- Repair missing or empty message files while preserving the existing
+  database identity and restore checkpoints. Count successful saves in
+  backup progress.
+- Refresh labels only after a successful read for the right message.
+  A successful response without labels clears that message's labels.
+  A failed refresh preserves the previous labels.
+
+### Fork packaging and updates
+
+- Use `1.97+cx.1` for the application and reserve `v1.97+cx.1` for the GitHub
+  release. Preserve numeric Windows file and product versions.
+- Check the fork's releases using PEP 440 ordering. Filter out upstream and
+  unrelated tags. Keep `--short-version` offline for build and archive checks.
+
+### Validation
+
+Previous validation of the merged work included 54 passing regression tests
+and a standalone macOS ARM64 executable. The following live backup checks
+were reported successful before release preparation.
+
+| Check | Result |
+| --- | --- |
+| Initial backup | 97 messages |
+| Sustained backup | 3,020 messages |
+| Incremental backup and label refresh | Passed |
+| Interruption and recovery | Passed |
+| Additional production backup | 5,370 messages |
+| Full 2026 catch-up | Completed |
+
+All 65 offline regression tests passed during release preparation, including
+11 new version and update checks. The local macOS ARM64 build passed
+`--help`, `--short-version` and ad hoc signature verification. The live
+backups were not repeated. See the [build instructions](README.md#local-macos-arm64-build)
+for the tested dependencies and verification steps.
+
+### Restore reconciliation
+
+Gmail can accept an import before the client loses the response or exits
+without recording the local checkpoint. GYB records confirmed imports,
+including successful siblings in a partial batch. An unconfirmed item may
+still be present in the destination. There is no automatic reconciliation
+between the resume database and the target mailbox.
+
+**Check the destination before resuming an interrupted or ambiguous restore.**
+Keep the resume database and compare affected messages with the originals.
+A retry can create duplicates. `--noresume` discards recorded progress and
+starts over. Offline tests cover selected failure paths. Live restores,
+Windows and Linux builds, and Apple notarisation remain unverified.

@@ -17,16 +17,17 @@
 """\n%s\n\nGot Your Back (GYB) is a command line tool which allows users to
 backup and restore their Gmail.
 
-For more information, see https://git.io/gyb/
+For more information, see https://github.com/clementx2006/got-your-back
 """
 
 global __name__, __author__, __email__, __version__, __license__
 __program_name__ = 'Got Your Back: Gmail Backup'
 __author__ = 'Jay Lee'
 __email__ = 'jay0lee@gmail.com'
-__version__ = '1.97'
+__version__ = '1.97+cx.1'
 __license__ = 'Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)'
-__website__ = 'git.io/gyb'
+FORK_REPOSITORY = 'clementx2006/got-your-back'
+__website__ = f'https://github.com/{FORK_REPOSITORY}'
 __db_schema_version__ = '6'
 __db_schema_min_version__ = '6'        #Minimum for restore
 
@@ -116,6 +117,7 @@ import googleapiclient.errors
 
 import fmbox
 import labellang
+from gyb_version import parse_fork_version
 
 def getGYBVersion(divider="\n"):
   api_client_ver = lib_version('google-api-python-client')
@@ -704,58 +706,74 @@ def readFile(filename, mode='r', continueOnError=False, displayError=True, encod
   except (LookupError, UnicodeDecodeError, UnicodeError) as e:
     systemErrorExit(2, str(e))
 
-def doGYBCheckForUpdates(forceCheck=False, debug=False):
+def latestForkRelease(releases, include_prereleases=False):
+  """GitHub returns publication order, which can include older maintenance releases."""
+  latest = None
+  for release in releases:
+    if not isinstance(release, dict) or release.get('draft'):
+      continue
+    if release.get('prerelease') and not include_prereleases:
+      continue
+    tag = release.get('tag_name')
+    version = parse_fork_version(tag)
+    if version is None:
+      continue
+    url = f'{__website__}/releases/tag/{tag}'
+    if release.get('html_url', url) not in (url, url.replace('+', '%2B')):
+      continue
+    if latest is None or version > latest[0]:
+      latest = (version, release, url)
+  return latest
 
-  def _LatestVersionNotAvailable():
-    if forceCheck:
-      systemErrorExit(4, 'GYB Latest Version information not available')
+
+def doGYBCheckForUpdates(forceCheck=False, debug=False):
   last_update_check_file = os.path.join(options.config_folder, 'lastcheck.txt')
-  current_version = __version__
   now_time = calendar.timegm(time.gmtime())
-  check_url = 'https://api.github.com/repos/jay0lee/got-your-back/releases' # includes pre-releases
   if not forceCheck:
-    last_check_time_str = readFile(last_update_check_file, continueOnError=True, displayError=False)
-    last_check_time = int(last_check_time_str) if last_check_time_str and last_check_time_str.isdigit() else 0
-    if last_check_time > now_time-604800:
+    if os.path.isfile(os.path.join(options.config_folder, 'noupdatecheck.txt')):
       return
-    check_url = check_url + '/latest' # latest full release
+    last_check = readFile(last_update_check_file, continueOnError=True, displayError=False)
+    if last_check and last_check.isdigit() and int(last_check) > now_time-604800:
+      return
+
+  current_version = parse_fork_version(__version__)
+  if current_version is None:
+    return
+  check_url = f'https://api.github.com/repos/{FORK_REPOSITORY}/releases?per_page=100'
   headers = {'Accept': 'application/vnd.github.v3.text+json',
              'User-Agent': getGYBVersion(' | ')}
-  anonhttpc = _createHttpObj()
   try:
-    (_, c) = anonhttpc.request(check_url, 'GET', headers=headers)
-    try:
-      release_data = json.loads(c.decode('utf-8'))
-    except ValueError:
-      _LatestVersionNotAvailable()
-      return
-    if isinstance(release_data, list):
-      release_data = release_data[0] # only care about latest release
-    if not isinstance(release_data, dict) or 'tag_name' not in release_data:
-      _LatestVersionNotAvailable()
-      return
-    latest_version = release_data['tag_name']
-    if latest_version[0].lower() == 'v':
-      latest_version = latest_version[1:]
-    if forceCheck or (latest_version > current_version):
-      print('Version Check:\n Current: {0}\n Latest: {1}'.format(current_version, latest_version))
-    if latest_version <= current_version:
-      writeFile(last_update_check_file, str(now_time), continueOnError=True, displayError=forceCheck)
-      return
-    announcement = release_data.get('body_text', 'No details about this release')
-    sys.stderr.write('\nGYB %s release notes:\n\n' % latest_version)
-    sys.stderr.write(announcement)
-    try:
-      print('\n\nHit CTRL+C to visit the GYB website and download the latest release or wait 15 seconds to continue with this boring old version. GYB won\'t bother you with this announcement for 1 week or you can create a file named noupdatecheck.txt in the same location as gyb.py or gyb.exe and GYB won\'t ever check for updates.')
-      time.sleep(15)
-    except KeyboardInterrupt:
-      webbrowser.open(release_data['html_url'])
-      print('GYB exiting for update...')
-      sys.exit(0)
-    writeFile(last_update_check_file, str(now_time), continueOnError=True, displayError=forceCheck)
+    response, content = _createHttpObj(timeout=10).request(check_url, 'GET', headers=headers)
+    releases = json.loads(content)
+    if response.status != 200 or not isinstance(releases, list):
+      raise ValueError('Invalid GitHub releases response')
+    latest = latestForkRelease(releases, include_prereleases=forceCheck)
+  except (httplib2.HttpLib2Error, OSError, ValueError):
+    if forceCheck:
+      systemErrorExit(4, 'GYB latest fork version information not available')
     return
-  except (httplib2.HttpLib2Error, httplib2.ServerNotFoundError):
+
+  if latest is None and forceCheck:
+    systemErrorExit(4, 'No GYB fork releases available')
+  writeFile(last_update_check_file, str(now_time), continueOnError=True, displayError=forceCheck)
+  if latest is None:
     return
+  latest_version, release, url = latest
+  if forceCheck or latest_version > current_version:
+    print(f'Version Check:\n Current: {current_version}\n Latest: {latest_version}')
+  if latest_version <= current_version:
+    return
+  announcement = release.get('body_text') or 'No details about this release'
+  sys.stderr.write(f'\nGYB {latest_version} release notes:\n\n{announcement}\n')
+  try:
+    print(f'\nPress CTRL+C to open {url} or wait 15 seconds to continue. '
+          'GYB checks weekly. Create noupdatecheck.txt in your config folder to disable checks.')
+    time.sleep(15)
+  except KeyboardInterrupt:
+    webbrowser.open(url)
+    print('GYB exiting for update...')
+    sys.exit(0)
+
 
 def getAPIVer(api):
   if api == 'oauth2':
@@ -2386,6 +2404,9 @@ def main(argv):
   if options.debug:
     httplib2.debuglevel = 4
 
+  if options.shortversion:
+    sys.stdout.write(__version__)
+    sys.exit(0)
   doGYBCheckForUpdates(debug=options.debug)
   if options.version:
     print(getGYBVersion())
@@ -2402,9 +2423,6 @@ def main(argv):
     anonhttpc.request(f'https://{host}', headers=headers)
     cipher_name, tls_ver, _ = anonhttpc.connections[f'https:{host}'].sock.cipher()
     print(f'{host} connects using {tls_ver} {cipher_name}')
-    sys.exit(0)
-  if options.shortversion:
-    sys.stdout.write(__version__)
     sys.exit(0)
   if options.action == 'split-mbox':
     print('split-mbox is no longer necessary and is deprecated. Mbox file size should not impact restore performance in this version.')

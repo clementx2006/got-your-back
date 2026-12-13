@@ -14,7 +14,7 @@ OPTIONS:
    -p      Profile update (true, false). Should script add gyb command to environment. Default is true.
    -u      Admin user email address to use with GYB. Default is to prompt.
    -r      Regular user email address. Used to test service account access to user data. Default is to prompt.
-   -v      Version to install (latest, prerelease, draft, 3.8, etc). Default is latest.
+   -v      Version to install (latest, prerelease, draft, 1.97+cx.1). Default is latest.
 EOF
 }
 
@@ -135,11 +135,14 @@ case $myos in
     ;;
 esac
 
-if [ "$gybversion" == "latest" -o "$gybversion" == "prerelease" -o "$gybversion" == "draft" ]; then
-  release_url="https://api.github.com/repos/GAM-team/got-your-back/releases"
-else
-  release_url="https://api.github.com/repos/GAM-team/got-your-back/releases/tags/v$gybversion"
-fi
+repo="clementx2006/got-your-back"
+release_url="https://api.github.com/repos/$repo/releases"
+case "$gybversion" in
+  latest|prerelease|draft) release_url="$release_url?per_page=100";;
+  *)
+    gybversion=${gybversion#v}
+    release_url="$release_url/tags/v$gybversion";;
+esac
 
 if [ -z ${GHCLIENT+x} ]; then
   check_type="unauthenticated"
@@ -148,71 +151,59 @@ else
 fi
 
 echo_yellow "Checking GitHub URL $release_url for $gybversion GYB release ($check_type)..."
-release_json=$(curl -s $GHCLIENT $release_url 2>&1 /dev/null)
+release_json=$(curl -fsS $GHCLIENT "$release_url") || exit 1
 
-echo_yellow "Getting file and download URL..."
-# Python is sadly the nearest to universal way to safely handle JSON with Bash
-# At least this code should be compatible with just about any Python version ever
-# unlike GYB itself. If some users don't have Python we can try grep / sed / etc
-# but that gets really ugly
-pycode="import json
+# The standalone installer runs before GYB or packaging is installed.
+# For numeric X.Y[.Z]+cx.N tags, tuple ordering matches PEP 440.
+pycode=$(cat <<'PY'
+import json
+import re
 import sys
 
-attrib = sys.argv[1]
-gybversion = sys.argv[2]
+requested, platform, repo = sys.argv[1:]
+releases = json.load(sys.stdin)
+if not isinstance(releases, list):
+    releases = [releases]
+candidates = {}
+for release in releases:
+    tag = release.get('tag_name') or ''
+    match = re.fullmatch(r'v([0-9]+)\.([0-9]+)(?:\.([0-9]+))?\+cx\.([1-9][0-9]*)', tag)
+    if not match:
+        continue
+    if requested in ('latest', 'draft', 'prerelease'):
+        if bool(release.get('draft')) != (requested == 'draft'):
+            continue
+        if requested == 'latest' and release.get('prerelease'):
+            continue
+    elif tag != 'v' + requested:
+        continue
+    candidates[tuple(map(int, match.groups('0')))] = release
 
-release = json.load(sys.stdin)
-if type(release) is list:
-  for a_release in release:
-    if a_release['prerelease'] and gybversion != 'prerelease':
-      continue
-    elif a_release['draft'] and gybversion != 'draft':
-      continue
-    release = a_release
-    break
-try:
-  for asset in release['assets']:
-    if asset[attrib].endswith('$gybfile'):
-      print(asset[attrib])
-      break
-  else:
-    print('ERROR: Attribute: {0} for $gybfile version {1} not found'.format(attrib, gybversion))
-except KeyError:
-  print('ERROR: assets value not found in JSON value of:\n\n%s' % release)"
-
-pycmd="python3"
-$pycmd -V >/dev/null 2>&1
-rc=$?
-if (( $rc != 0 )); then
-  pycmd="python"
-fi
-$pycmd -V >/dev/null 2>&1
-rc=$?
-if (( $rc != 0 )); then
-  echo_red "ERROR: No version of python installed."
-  exit
-fi
-
-browser_download_url=$(echo "$release_json" | $pycmd -c "$pycode" browser_download_url $gybversion)
-if [[ ${browser_download_url:0:5} = "ERROR" ]]; then
-  echo_red "${browser_download_url}"
-  exit
-fi
-name=$(echo "$release_json" | $pycmd -c "$pycode" name $gybversion)
-if [[ ${name:0:5} = "ERROR" ]]; then
-  echo_red "${name}"
-  exit
-fi
-# Temp dir for archive
-temp_archive_dir=$(mktemp -d 2>/dev/null || mktemp -d -t 'mytmpdir')
+if not candidates:
+    sys.exit('No matching GYB fork release')
+release = candidates[max(candidates)]
+tag = release['tag_name']
+name = 'gyb-{}-{}'.format(tag[1:], platform)
+expected = 'https://github.com/{}/releases/download/{}/{}'.format(repo, tag, name)
+for asset in release.get('assets', []):
+    url = asset.get('browser_download_url', '')
+    if asset.get('name') == name and url.replace('%2B', '+') == expected:
+        print(name, url)
+        break
+else:
+    sys.exit('No matching fork asset for ' + name)
+PY
+)
+asset=$(printf '%s' "$release_json" | python3 -c "$pycode" "$gybversion" "$gybfile" "$repo") || exit 1
+read -r name browser_download_url <<< "$asset"
+temp_archive_dir=$(mktemp -d 2>/dev/null || mktemp -d -t 'mytmpdir') || exit 1
 echo_yellow "Downloading file $name from $browser_download_url to $temp_archive_dir ($check_type)..."
-# Save archive to temp w/o losing our path
-(cd $temp_archive_dir && curl -O -L $GHCLIENT $browser_download_url)
+curl -fsSL $GHCLIENT -o "$temp_archive_dir/$name" "$browser_download_url" || exit 1
 
 mkdir -p "$target_dir"
 
 echo_yellow "Extracting archive to $target_dir"
-tar xf $temp_archive_dir/$name -C "$target_dir"
+tar xf "$temp_archive_dir/$name" -C "$target_dir"
 rc=$?
 if (( $rc != 0 )); then
   echo_red "ERROR: extracting the GYB archive with tar failed with error $rc. Exiting."

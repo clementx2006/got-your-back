@@ -4,26 +4,23 @@ import re
 import sys
 from sys import platform
 
-import importlib
+sys.path.insert(0, SPECPATH)
+from gyb_version import windows_version
 
 sys.modules['FixTk'] = None
 
 with open("gyb.py") as f:
     version_file = f.read()
 version = re.search(r"^__version__ = ['\"]([^'\"]*)['\"]", version_file, re.M).group(1)
-version_list = [int(i) for i in version.split('.')]
-while len(version_list) < 4:
-  version_list.append(0)
-version_tuple = tuple(version_list)
-version_str = str(version_tuple)
+version_str = str(windows_version(version))
+version_path = os.path.join(workpath, 'version_info.txt')
 with open("version_info.txt.in") as f:
     version_info = f.read()
 version_info = version_info.replace("{VERSION}", version).replace(
     "{VERSION_TUPLE}", version_str
 )
-with open("version_info.txt", "w") as f:
+with open(version_path, "w") as f:
     f.write(version_info)
-print(version_info)
 
 # use our own cacerts.pem which we collected from Google
 extra_files = [('cacerts.pem', '.')]
@@ -69,7 +66,7 @@ target_arch = None
 codesign_identity = None
 entitlements_file = None
 manifest = None
-version = 'version_info.txt'
+version = None
 match platform:
     case "darwin":
         codesign_identity = os.getenv('codesign_identity')
@@ -80,6 +77,7 @@ match platform:
         target_arch = None
         strip = False
         manifest = 'gyb.exe.manifest'
+        version = version_path
     case _:
         target_arch = None
         strip = True

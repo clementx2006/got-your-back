@@ -29,7 +29,7 @@ VSVersionInfo(
       [
       StringTable(
         '040904b0',
-        [StringStruct('CompanyName', 'GAM-team'),
+        [StringStruct('CompanyName', 'clementx2006 (independent GYB fork)'),
         StringStruct('FileDescription', 'Gmail backup tool'),
         StringStruct('FileVersion', '{VERSION}'),
         StringStruct('LegalCopyright', 'Copyright (c) 2025 GAM team'),

@@ -66,6 +66,7 @@ client_secrets.json
 privatekey.p12
 
 # builds
+/version_info.txt
 *.zip
 *.exe
 *.msi

@@ -1,7 +1,9 @@
 ; --- 1. PREPROCESSOR DEFINITIONS ---
-#define AppVersion GetEnv("GYBVERSION")
-#if AppVersion == ""
-  #define AppVersion "1.97"
+#define GybExe "dist\gyb\gyb.exe"
+#define AppVersion GetStringFileInfo(GybExe, "ProductVersion")
+#define NumericVersion GetVersionNumbersString(GybExe)
+#if AppVersion == "" || NumericVersion == ""
+  #error Missing GYB executable version information
 #endif
 
 ; Pull architecture directly from GitHub Actions environment variable
@@ -12,7 +14,11 @@
 AppId={{15C3FD21-B13C-4E34-B26D-CD9424D19E9F}
 AppName=Got Your Back
 AppVersion={#AppVersion}
-AppPublisher=Jay Lee - jay0lee@gmail.com
+VersionInfoVersion={#NumericVersion}
+VersionInfoProductVersion={#NumericVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
+AppPublisher=clementx2006 (independent GYB fork)
 DefaultDirName={sd}\GYB
 LicenseFile=dist\gyb\LICENSE
 PrivilegesRequired=admin

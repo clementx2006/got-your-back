@@ -1,0 +1,148 @@
+name: Build and attest GYB release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'release-test/v*'
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and test macOS ARM64
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout authorised source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.15.3'
+          architecture: arm64
+
+      - name: Install build dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          python -VV
+          python -m venv .venv
+          .venv/bin/python -m pip install \
+            -r requirements-macos-arm64.txt
+          .venv/bin/python -m pip check
+
+      - name: Validate release tag
+        run: |
+          version=$(.venv/bin/python gyb.py --short-version)
+          case "$GITHUB_REF_NAME" in
+            "v$version"|"release-test/v$version")
+              ;;
+            *)
+              echo "Tag does not match application version"
+              exit 1
+              ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "GYB_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Run regression tests
+        run: |
+          .venv/bin/python -m unittest discover -v
+
+      - name: Build application
+        run: |
+          unset codesign_identity
+          export PYINSTALLER_BUILD_ONEDIR=yes
+          export PYINSTALLER_CONFIG_DIR="$RUNNER_TEMP/pyinstaller"
+
+          .venv/bin/python -m PyInstaller \
+            --clean --noconfirm \
+            --distpath dist/stage \
+            --workpath dist/build \
+            gyb.spec
+
+      - name: Verify application
+        run: |
+          app=dist/stage/gyb
+          file "$app/gyb"
+          test "$(lipo -archs "$app/gyb")" = arm64
+          codesign --verify --strict "$app/gyb"
+          "$app/gyb" --help >/dev/null
+          test "$("$app/gyb" --short-version)" = "$GYB_VERSION"
+
+      - name: Package and verify archive
+        run: |
+          app=dist/stage/gyb
+          cp LICENSE README.md CHANGELOG.md \
+            requirements-macos-arm64.txt \
+            requirements.txt "$app/"
+
+          mkdir -p dist/release
+          archive="gyb-$GYB_VERSION-macos-aarch64.tar.xz"
+
+          COPYFILE_DISABLE=1 tar -cJf \
+            "dist/release/$archive" -C dist/stage gyb
+
+          (
+            cd dist/release
+            shasum -a 256 "$archive" > "$archive.sha256"
+            shasum -a 256 -c "$archive.sha256"
+          )
+
+          mkdir dist/verify
+          tar -xJf "dist/release/$archive" -C dist/verify
+
+          (
+            cd dist/verify
+            test "$(./gyb/gyb --short-version)" = "$GYB_VERSION"
+            ./gyb/gyb --help >/dev/null
+            codesign --verify --strict ./gyb/gyb
+          )
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gyb-release
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  attest:
+    name: Attest release assets
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gyb-release
+          path: release
+
+      - name: Verify archive checksum
+        working-directory: release
+        run: |
+          sha256sum -c -- *.sha256
+
+      - name: Attest archive and checksum
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/*.tar.xz
+            release/*.sha256
+          create-storage-record: false

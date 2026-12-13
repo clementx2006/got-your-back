@@ -327,10 +327,16 @@ The macOS ARM64 release workflow builds, tests and generates signed
 build attestations for release artifacts.
 
 Archives produced by this workflow can be verified using their SHA-256 checksums
-and GitHub CLI:
+and GitHub CLI. Set the archive, release version and expected
+source commit independently before verification:
 
 ```sh
-gh attestation verify FILE -R clementx2006/got-your-back
+gh attestation verify "$ARCHIVE" \
+  --repo clementx2006/got-your-back \
+  --signer-workflow clementx2006/got-your-back/.github/workflows/release.yml \
+  --source-ref "refs/tags/v$VERSION" \
+  --source-digest "$APPROVED_COMMIT" \
+  --deny-self-hosted-runners
 ```
 
 See the [release workflow](.github/workflows/release.yml)

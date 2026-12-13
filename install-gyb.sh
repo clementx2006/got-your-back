@@ -152,7 +152,7 @@ def install(app, target, version):
 def main():
     parser = argparse.ArgumentParser(prog='install-gyb.sh', description='Install GYB for Apple Silicon')
     parser.add_argument('-d', type=Path, default=Path.home() / 'bin', help='parent of gyb/ (default ~/bin)')
-    parser.add_argument('-v', default='latest', help='stable fork version, e.g. 1.97+cx.1 (default latest)')
+    parser.add_argument('-v', default='latest', help='stable fork version, e.g. 1.97+cx.2 (default latest)')
     parser.add_argument('-l', action='store_true', help='upgrade without setup (all installs skip setup)')
     parser.add_argument('-p', choices=['false'], help=argparse.SUPPRESS)
     parser.add_argument('--archive', type=Path, help='local archive with adjacent .sha256 file')
@@ -163,7 +163,7 @@ def main():
         parser.error('This release requires native macOS on Apple Silicon')
     requested = args.v.removeprefix('v')
     if args.v != 'latest' and not re.fullmatch(VERSION, requested):
-        parser.error('Expected latest or a fork version such as 1.97+cx.1')
+        parser.error('Expected latest or a fork version such as 1.97+cx.2')
 
     parent = args.d.expanduser().resolve()
     parent.mkdir(parents=True, exist_ok=True)

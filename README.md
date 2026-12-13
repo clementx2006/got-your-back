@@ -7,14 +7,14 @@ is an independently maintained fork of
 originally written by [Jay Lee](mailto:jay0lee@gmail.com).
 The [Apache License 2.0](LICENSE) and upstream copyright notices remain in place.
 
-This fork builds on upstream **1.97**. The first fork release candidate is
-**1.97+cx.1**, with planned tag **v1.97+cx.1**. See the [changelog](CHANGELOG.md)
+This fork builds on upstream **1.97**. The current fork release candidate is
+**1.97+cx.2**, with planned tag **v1.97+cx.2**. See the [changelog](CHANGELOG.md)
 for the quota and backup fixes, validation history and
 [restore limitations](CHANGELOG.md#restore-reconciliation).
 
 ## macOS Apple Silicon only
 
-**1.97+cx.1 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
+**1.97+cx.2 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
 outside this release. Use a native Terminal session on an Apple Silicon Mac.
 The installer needs Python 3.9 or later, `curl`, `tar` and `lipo` (Apple Command
 Line Tools). The installed app includes its own Python runtime.
@@ -28,14 +28,14 @@ Use this fork's installer with the fork's assets.
 
 Run these commands in zsh from the directory containing this fork's
 [`install-gyb.sh`](install-gyb.sh). After publication you can also download
-the script from the source tree at tag `v1.97+cx.1`.
+the script from the source tree at tag `v1.97+cx.2`.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.1
+zsh ./install-gyb.sh -v 1.97+cx.2
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
-The version should be `1.97+cx.1`. The installer verifies the archive against
+The version should be `1.97+cx.2`. The installer verifies the archive against
 its matching `.sha256` file before extracting it into a temporary directory.
 It checks for an ARM64 executable and runs `--short-version` in staging and
 again at the final path. A missing, malformed or incorrect checksum stops
@@ -57,7 +57,7 @@ Google setup or prompts for credentials.
 
 Stop running GYB jobs first. Use the same installation parent as before.
 For the default location, the following command installs the latest stable
-fork release. Add `-v 1.97+cx.1` to request this specific version.
+fork release. Add `-v 1.97+cx.2` to request this specific version.
 
 ```sh
 zsh ./install-gyb.sh -l
@@ -68,7 +68,7 @@ For a custom location, `-d` takes the **parent** of the `gyb/` folder. Quote
 paths containing spaces. This example upgrades `~/My Tools/gyb/gyb`.
 
 ```sh
-zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.1
+zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.2
 "$HOME/My Tools/gyb/gyb" --short-version
 ```
 
@@ -90,8 +90,8 @@ retrying.
 Download these two files from the same fork release into one folder, keeping
 their names unchanged.
 
-- `gyb-1.97+cx.1-macos-aarch64.tar.xz`
-- `gyb-1.97+cx.1-macos-aarch64.tar.xz.sha256`
+- `gyb-1.97+cx.2-macos-aarch64.tar.xz`
+- `gyb-1.97+cx.2-macos-aarch64.tar.xz.sha256`
 
 To install the downloaded archive offline, run this from the directory
 containing the installer. It uses the adjacent checksum file and the same
@@ -99,7 +99,7 @@ staging and rollback checks as an online install. You can also use this
 command with a locally built archive.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.1 --archive "$HOME/Downloads/gyb-1.97+cx.1-macos-aarch64.tar.xz"
+zsh ./install-gyb.sh -v 1.97+cx.2 --archive "$HOME/Downloads/gyb-1.97+cx.2-macos-aarch64.tar.xz"
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
@@ -107,7 +107,7 @@ For a manual **fresh install without the script**, run `shasum -a 256` on
 the archive and compare the full digest and filename to the single entry in
 the checksum file. Stop if either differs or the checksum file is absent
 or malformed. Extract the verified archive into an empty folder, run
-`./gyb/gyb --short-version` there and confirm `1.97+cx.1`. Move the entire
+`./gyb/gyb --short-version` there and confirm `1.97+cx.2`. Move the entire
 `gyb/` folder, including `lib/`, into an unused destination and verify the
 version again. Use the installer for upgrades to avoid overwriting user data.
 
@@ -115,6 +115,117 @@ For general usage, see the [upstream wiki](https://github.com/GAM-team/got-your-
 and [original discussion group](https://groups.google.com/group/got-your-back).
 Report fork-specific issues to [this repository](https://github.com/clementx2006/got-your-back/issues).
 Keep credentials and mailbox contents out of reports.
+
+## Gmail quota and performance
+
+Starting with 1.97+cx.2, Gmail quota and batch sizes can be
+configured without changing the source code.
+
+| Option | Default | Supported values |
+| --- | --- | --- |
+| `--quota-per-minute` | 2400 | 60–6000 quota units/minute |
+| `--batch-size` | 10 for backup; 1 for restore | 1–100, subject to action-specific caps |
+| `--stats` | Disabled | Enable optional performance statistics |
+
+The quota budget is enforced locally per GYB process using a rolling
+60-second window. It does not change Google's server-side quota.
+Other processes using the same Gmail account and API project may
+consume additional quota.
+
+Message reads and imports are capped at 50 operations per batch.
+GYB automatically splits batches when their combined quota cost
+would exceed the configured minute budget.
+
+With the verified multipart client, raw message reads cost 60
+quota units each, while minimal and metadata reads cost 20.
+Batching reduces HTTP overhead but does not reduce quota consumption.
+
+### Example configurations
+
+Retain the cx.1 performance defaults:
+
+```sh
+gyb --email user@example.com --action backup --stats
+```
+
+Use the sustained-tested high-performance configuration:
+
+```sh
+gyb --email user@example.com --action backup --quota-per-minute 4800 --batch-size 10 --stats
+```
+
+Use a moderate increase over the default quota budget:
+
+```sh
+gyb --email user@example.com --action backup --quota-per-minute 3600 --batch-size 10 --stats
+```
+
+Higher quota settings may trigger Gmail throttling. Larger batches
+may increase peak memory use, especially for messages with large
+attachments. The existing retry and backoff policies remain in place.
+Use `--memory-limit` when appropriate; size estimation requires
+additional Gmail requests.
+
+The default quota and backup batch size are unchanged from cx.1.
+No database migration is required.
+
+### Measured performance
+
+Live testing on one Gmail account demonstrated the following
+performance using the macOS ARM64 development environment.
+
+| Quota/min | Batch | Messages | Messages/hour | Rate-limit results |
+| ---: | ---: | ---: | ---: | ---: |
+| 2400 | 10 | 317 | 2373 | 0 |
+| 2400 | 40 | 317 | 1583 | 44 |
+| 3000 | 10 | 317 | 2952 | 0 |
+| 3600 | 10 | 317 | 3558 | 0 |
+| 4800 | 10 | 317 | 4738 | 0 |
+| 6000 | 10 | 317 | 5181 | 0 |
+| 4800 | 10 | 2776 | 4785 | 0 |
+
+The six 317-message backups contained matching Gmail message IDs
+and SHA-256 file hashes, including the run affected by rate limiting.
+
+The sustained 2776-message backup completed in 2088.5 seconds,
+with no observed rate-limit results or retries. A subsequent
+incremental run refreshed all 2776 messages in 698.1 seconds
+without downloading any new messages.
+
+A larger batch is not necessarily faster. The batch-40 test
+encountered throttling and performed worse than batch 10.
+
+A quota budget of 4800 with batch size 10 approximately doubled
+measured sustained throughput compared with the default benchmark.
+Results may vary by account, network, message sizes and Gmail
+server-side limits. The conservative defaults remain unchanged.
+
+### Performance statistics
+
+The optional `--stats` flag reports per-invocation statistics to
+standard error, including:
+
+- Configured quota and requested batch size.
+- Locally accounted Gmail quota units and reservations.
+- Time spent waiting in the quota limiter.
+- GYB retry rounds and observed rate-limit results.
+- Successfully backed-up messages and refreshed labels.
+- Elapsed time and average backup throughput.
+
+Statistics include locally accounted authentication replays and
+retry requests. They do not represent Google's measured quota usage.
+Retry rounds count GYB-level retries, not internal HTTP replays.
+Rate-limit results count affected request results, which may differ
+from the number of HTTP errors.
+
+Average quota utilisation is reported for runs lasting at least
+60 seconds and can exceed 100% over finite observation periods.
+
+Statistics are not stored in the backup database and require no
+additional Gmail requests. Failed or interrupted operations also
+report statistics when normal exception handling remains possible.
+
+Detailed restore completion statistics are not included in cx.2.
 
 ## Version and update policy
 
@@ -178,7 +289,7 @@ test "$(lipo -archs "$app/gyb")" = arm64
 codesign --verify --strict "$app/gyb"
 "$app/gyb" --help >/dev/null
 version=$("$app/gyb" --short-version)
-test "$version" = "1.97+cx.1"
+test "$version" = "1.97+cx.2"
 test "$version" = "$(.venv/bin/python gyb.py --short-version)"
 ```
 

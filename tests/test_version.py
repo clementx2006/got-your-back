@@ -14,10 +14,10 @@ from gyb_version import parse_fork_version, windows_version
 
 class VersionTests(unittest.TestCase):
     def test_application_and_tag(self):
-        self.assertEqual(gyb.__version__, '1.97+cx.1')
+        self.assertEqual(gyb.__version__, '1.97+cx.2')
         for prefix in ('', 'v', 'V'):
-            self.assertEqual(parse_fork_version(prefix + gyb.__version__), Version('1.97+cx.1'))
-        self.assertIn('Got Your Back 1.97+cx.1', gyb.getGYBVersion())
+            self.assertEqual(parse_fork_version(prefix + gyb.__version__), Version('1.97+cx.2'))
+        self.assertIn('Got Your Back 1.97+cx.2', gyb.getGYBVersion())
 
     def test_reject_other_channels_and_invalid_tags(self):
         for tag in (None, 123, '', 'v', '1.97', 'v2.00', 'v1.97+other.5', 'v1.97+cx',
@@ -34,7 +34,7 @@ class VersionTests(unittest.TestCase):
             self.assertLess(before, after)
 
     def test_windows_version(self):
-        self.assertEqual(windows_version(gyb.__version__), (1, 97, 0, 1))
+        self.assertEqual(windows_version(gyb.__version__), (1, 97, 0, 2))
         self.assertEqual(windows_version('1.97.3+cx.10'), (1, 97, 3, 10))
         for invalid in ('1.97+cx.bad', '1.97+cx.65536', '1.65536+cx.1'):
             with self.assertRaises(ValueError):

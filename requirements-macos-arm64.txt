@@ -1,4 +1,4 @@
-# Local macOS ARM64 build snapshot for GYB 1.97+cx.1 (CPython 3.15.3, pip 26.3)
+# Local macOS ARM64 build snapshot for GYB 1.97+cx.2 (CPython 3.15.3, pip 26.3)
 -r requirements.txt
 altgraph==0.17.5
 certifi==2026.11.20

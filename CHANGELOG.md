@@ -1,6 +1,68 @@
 # Changelog
 
-## 1.97+cx.1 (unreleased)
+## 1.97+cx.2 (2026-12-13)
+
+Configurable Gmail quota and performance controls, building on cx.1.
+
+### Performance and quota
+
+- Add `--quota-per-minute` with a default of 2400 and an accepted
+  range of 60–6000 units per minute.
+- Split batches according to both operation count and quota cost.
+- Raise the maximum read batch size from 10 to 50 while retaining
+  the existing default of 10.
+- Preserve existing retry, backoff, authentication replay accounting
+  and per-message checkpointing behaviour.
+- Add optional `--stats` reporting for locally accounted quota,
+  limiter waiting time, retries, rate-limit results, backup progress
+  and throughput.
+
+### Compatibility
+
+- No backup database schema changes or migration requirements.
+- Existing quota and batch defaults remain unchanged.
+- macOS ARM64 remains the supported release platform.
+- Existing restore reconciliation limitations remain applicable.
+
+### Validation
+
+All 88 offline regression tests passed during development.
+
+Live validation completed successfully:
+
+- Six independent 317-message backups across different quota
+  and batch settings.
+- Matching message IDs and SHA-256 hashes across all six backups,
+  with no missing or duplicate files or database UID discrepancies.
+- Successful recovery from 44 rate-limited results in the
+  batch-40 benchmark.
+- Maximum configured quota of 6000 tested without observed throttling.
+- Sustained backup of 2776 messages at 4800 quota units/minute
+  and batch size 10, achieving 4785 messages/hour.
+- Incremental refresh of all 2776 messages without new downloads.
+- Zero retries or observed rate-limit results in both sustained
+  and incremental runs.
+
+A total of 4678 message downloads and 2776 label refreshes
+were completed during live testing.
+
+The default quota remains 2400 and the default backup batch
+size remains 10.
+
+The standalone macOS ARM64 build passed executable architecture,
+local code signature, version consistency and command-line help
+verification. All 88 offline regression tests passed after the
+version bump. The uncompressed application occupies approximately
+40 MB.
+
+Fresh installation and upgrade from the published cx.1 release
+passed using the local archive installer. SHA-256 verification
+confirmed preservation of test user files. Installer rollback
+directory cleanup also passed.
+
+The application is ad hoc signed, not Apple-notarised.
+
+## 1.97+cx.1 (2026-12-13)
 
 First independent clementx2006 build based on GAM-team GYB 1.97.
 The quota and integrity changes below were merged at

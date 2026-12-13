@@ -24,7 +24,7 @@ global __name__, __author__, __email__, __version__, __license__
 __program_name__ = 'Got Your Back: Gmail Backup'
 __author__ = 'Jay Lee'
 __email__ = 'jay0lee@gmail.com'
-__version__ = '1.97+cx.1'
+__version__ = '1.97+cx.2'
 __license__ = 'Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)'
 FORK_REPOSITORY = 'clementx2006/got-your-back'
 __website__ = f'https://github.com/{FORK_REPOSITORY}'
@@ -226,13 +226,21 @@ Account to authenticate.')
     dest='spamtrash',
     action='store_true',
     help='Optional: Include Spam and Trash folders in backup, estimate and count actions. This is always enabled for purge.')
+  parser.add_argument('--stats',
+    action='store_true',
+    help='Print performance statistics at the end of the operation.')
+  parser.add_argument('--quota-per-minute',
+    type=int,
+    default=DEFAULT_GMAIL_QUOTA,
+    metavar='UNITS',
+    help='Gmail quota budget per minute (60-6000; default: 2400).')
   parser.add_argument('--batch-size',
     dest='batch_size',
     metavar='{1 - 100}',
     type=int,
     choices=list(range(1,101)),
     default=0, # default of 0 means use per action default
-    help='Maximum operations per batch (reads capped at 10, restores at 50).')
+    help='Maximum operations per batch (reads and restores capped at 50).')
   parser.add_argument('--noresume', 
     action='store_true',
     help='Optional: On restores, start from beginning. Default is to resume \
@@ -304,7 +312,10 @@ where last restore left off.')
   parser.add_argument('--help',
     action='help',
     help='Display this message.')
-  return parser.parse_args(argv)
+  parsed = parser.parse_args(argv)
+  if not MIN_GMAIL_QUOTA <= parsed.quota_per_minute <= MAX_GMAIL_QUOTA:
+    parser.error('--quota-per-minute must be between 60 and 6000')
+  return parsed
 
 # from:
 # https://developers.google.com/workspace/gmail/api/guides/quotas
@@ -322,11 +333,65 @@ GOOGLEQUOTAS = {
 }
 
 
+DEFAULT_GMAIL_QUOTA = 2400
+MIN_GMAIL_QUOTA = 60
+MAX_GMAIL_QUOTA = 6000
+
+
+class PerformanceStats:
+  def __init__(self, parsed):
+    self.action = parsed.action
+    self.budget = parsed.quota_per_minute
+    self.batch_size = parsed.batch_size or 'default'
+    self.started = time.monotonic()
+    self.quota_units = 0
+    self.reservations = 0
+    self.limiter_wait = 0.0
+    self.retry_rounds = 0
+    self.rate_limit_results = 0
+    self.backed_up = 0
+    self.refreshed = 0
+
+  def report(self, status):
+    elapsed = max(0, time.monotonic() - self.started)
+    rate = self.backed_up * 60 / elapsed if elapsed else 0
+    utilisation = (
+        f'{self.quota_units * 6000 / (elapsed * self.budget):.2f}%'
+        if elapsed >= 60 else 'n/a (run under 60s)')
+    rows = [
+      ('Action', self.action),
+      ('Status', status),
+      ('Quota budget/min', self.budget),
+      ('Requested batch size', self.batch_size),
+      ('Accounted quota units', self.quota_units),
+      ('Quota reservations', self.reservations),
+      ('Average quota utilisation', utilisation),
+      ('Limiter wait', f'{self.limiter_wait:.1f}s'),
+      ('GYB retry rounds', self.retry_rounds),
+      ('Rate-limit results', self.rate_limit_results),
+      ('Messages backed up', self.backed_up),
+      ('Labels refreshed', self.refreshed),
+      ('Elapsed time', f'{elapsed:.1f}s'),
+      ('Backup rate/min', f'{rate:.2f}'),
+      ('Backup rate/hour', f'{rate * 60:.2f}'),
+    ]
+    lines = ['\nGYB Performance Summary', '-' * 44]
+    lines.extend(f'{name + ":":<28}{value}'
+                 for name, value in rows)
+    lines.append('-' * 44)
+    print('\n'.join(lines), file=sys.stderr)
+
+
+run_stats = ContextVar('run_stats', default=None)
+
+
 class GmailLimiter:
   """Pace dispatches and enforce a rolling minute even across batch sizes."""
-  budget = 2400
 
-  def __init__(self):
+  def __init__(self, budget=DEFAULT_GMAIL_QUOTA):
+    if not MIN_GMAIL_QUOTA <= budget <= MAX_GMAIL_QUOTA:
+      raise ValueError("Invalid Gmail quota budget")
+    self.budget = budget
     self.lock = threading.Lock()
     self.history = deque()
     self.ready = 0
@@ -338,7 +403,9 @@ class GmailLimiter:
   def acquire(self, units):
     if units > self.budget:
       raise ValueError("Gmail batch exceeds the minute budget")
+    stats = run_stats.get()
     with self.lock:
+      started = time.monotonic() if stats is not None else 0
       while True:
         now = time.monotonic()
         while self.history and self.history[0][0] <= now:
@@ -349,6 +416,10 @@ class GmailLimiter:
         if ready <= now:
           self.history.append((now + 60, units))
           self.ready = now + units * 60 / self.budget
+          if stats is not None:
+            stats.quota_units += units
+            stats.reservations += 1
+            stats.limiter_wait += now - started
           return
         time.sleep(ready - now)
 
@@ -360,7 +431,7 @@ sending_gmail = ContextVar('sending_gmail', default=False)
 # Other versions use the public single-request API with the same limiter.
 BATCH_CLIENT_VERIFIED = lib_version('google-api-python-client') == '2.204.1'
 MESSAGE_WRITES = ('gmail.users.messages.import', 'gmail.users.messages.insert')
-READ_LIMIT = 10
+READ_LIMIT = 50
 IMPORT_LIMIT = 50
 
 
@@ -1056,17 +1127,36 @@ def sendGmailBatch(gmail, requests):
   return results
 
 
+def quotaBatches(requests, limit, budget):
+  """Split requests without exceeding count or quota limits."""
+  pending = {}
+  units = 0
+  for key, request in requests.items():
+    cost = gmailCost(request)
+    if cost > budget:
+      raise ValueError("Gmail request exceeds the minute budget")
+    if pending and (len(pending) >= limit or units + cost > budget):
+      yield pending
+      pending = {}
+      units = 0
+    pending[key] = request
+    units += cost
+  if pending:
+    yield pending
+
+
 def gmailBatchResults(gmail, requests, limit, may_retry):
   """Yield each resolved request once, before waiting for unresolved ones."""
   if not BATCH_CLIENT_VERIFIED:
     limit = 1  # Checkpoint each response before sending the next request.
-  items = iter(requests.items())
-  while True:
-    pending = dict(islice(items, limit))
-    if not pending:
-      return
+  for pending in quotaBatches(requests, limit, gmail_limiter.budget):
     for attempt in range(1, MAX_ATTEMPTS + 1):
       results = sendGmailBatch(gmail, pending)
+      stats = run_stats.get()
+      if stats is not None:
+        stats.rate_limit_results += sum(
+            quotaRejected(error)
+            for _, error in results.values())
       # A success callback can itself need Gmail (e.g. an uncached label).
       delay = max(retryAfter(err) for _, err in results.values())
       deadline = time.monotonic() + delay
@@ -1081,6 +1171,8 @@ def gmailBatchResults(gmail, requests, limit, may_retry):
         yield key, response, error
       if not pending:
         break
+      if stats is not None:
+        stats.retry_rounds += 1
       _backoff(attempt, MAX_ATTEMPTS, errorSummary(retry_error), deadline - time.monotonic())
 
 
@@ -1106,6 +1198,12 @@ def executeReadBatch(gmail, requests, callback, connection=None):
           saved = callback(key, response, None)
       if saved is not False:  # Ordinary backups deliberately skip chats.
         completed += 1
+        stats = run_stats.get()
+        if stats is not None and connection is not None:
+          if callback in (backup_message, backup_chat):
+            stats.backed_up += 1
+          elif callback is refresh_message:
+            stats.refreshed += 1
     except (ValueError, KeyError, TypeError, OverflowError) as exc:
       # Keep valid siblings, even when an earlier item was malformed.
       if payload_error is None:
@@ -1147,10 +1245,17 @@ def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reaso
           sys.stderr.write(f"\nNetwork error: {e} - Giving up.\n")
           return
         raise
+      stats = run_stats.get()
+      if stats is not None and getattr(method, 'methodId', '').startswith('gmail.'):
+        stats.retry_rounds += 1
       _backoff(n, retries, e)
       continue
     except googleapiclient.errors.HttpError as e:
       http_status, reason = httpErrorInfo(e)
+      stats = run_stats.get()
+      if stats is not None and getattr(method, 'methodId', '').startswith('gmail.'):
+        if http_status == 429 or (http_status == 403 and reason in RATE_LIMIT_REASONS):
+          stats.rate_limit_results += 1
       if reason in throw_reasons:
         raise
       if getattr(method, 'methodId', None) in MESSAGE_WRITES and not isResumableImport(method):
@@ -1160,6 +1265,8 @@ def callGAPI(service, function, soft_errors=False, throw_reasons=[], retry_reaso
       else:
         retry = transient(e) or reason in retry_reasons
       if n != retries and retry:
+        if stats is not None and getattr(method, 'methodId', '').startswith('gmail.'):
+          stats.retry_rounds += 1
         _backoff(n, retries, reason, retryAfter(e))
         continue
       sys.stderr.write(f'\n{errorSummary(e)}\n')
@@ -2399,8 +2506,33 @@ def convert_timestamp(val):
             raise v
 
 def main(argv):
+  parsed = SetupOptionParser(argv)
+  stats = (PerformanceStats(parsed)
+           if parsed.stats and not parsed.version
+           and not parsed.shortversion else None)
+  token = run_stats.set(stats)
+  status = 'failed'
+  try:
+    result = _run(parsed)
+    status = 'completed'
+    return result
+  except KeyboardInterrupt:
+    status = 'interrupted'
+    raise
+  except SystemExit as exc:
+    if exc.code is None or exc.code == 0:
+      status = 'completed'
+    raise
+  finally:
+    run_stats.reset(token)
+    if stats is not None:
+      stats.report(status)
+
+
+def _run(parsed):
   global options, gmail
-  options = SetupOptionParser(argv)
+  options = parsed
+  gmail_limiter.budget = options.quota_per_minute
   if options.debug:
     httplib2.debuglevel = 4
 

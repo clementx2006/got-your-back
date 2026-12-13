@@ -182,6 +182,49 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.sent, [['a'], ['b']])
         self.assertEqual(self.now, 120)
 
+    def test_configurable_backup_batch_size(self):
+        ids = [str(i) for i in range(51)]
+
+        cases = [
+            ((), [10, 10, 10, 10, 10, 1]),
+            (('--batch-size', '50'), [40, 10, 1]),
+            (('--batch-size', '50',
+              '--quota-per-minute', '6000'), [50, 1]),
+            (('--batch-size', '100',
+              '--quota-per-minute', '6000'), [50, 1]),
+        ]
+
+        for args, expected in cases:
+            with self.subTest(args=args):
+                self.sent.clear()
+                self.messages(*ids)
+
+                def respond(keys):
+                    return {
+                        key: {
+                            'id': key,
+                            'raw': 'YQ==',
+                            'internalDate': '1000',
+                        }
+                        for key in keys
+                    }
+
+                self.results = [respond for _ in expected]
+
+                with tempfile.TemporaryDirectory() as folder:
+                    self.cli(folder, 'backup', *args)
+                    self.assertEqual(
+                        len(list(Path(folder).rglob('*.eml'))),
+                        51)
+
+                self.assertEqual(
+                    [len(batch) for batch in self.sent],
+                    expected)
+                self.assertEqual(
+                    [key for batch in self.sent for key in batch],
+                    ids)
+                self.assertEqual(self.results, [])
+
     def test_partial_retry(self):
         self.results = [{'a': {'id': 'a'}, 'b': error(403, 'rateLimitExceeded')},
                         {'b': error(429)}, {'b': {'id': 'b'}}]
@@ -247,15 +290,15 @@ class QuotaTests(unittest.TestCase):
 
     def test_large_estimate_batch(self):
         ids = [str(i) for i in range(100)]
-        self.results = [{key: {'id': key, 'sizeEstimate': 3} for key in ids[i:i+10]}
-                        for i in range(0, 100, 10)]
+        self.results = [{key: {'id': key, 'sizeEstimate': 3} for key in ids[i:i+50]}
+                        for i in range(0, 100, 50)]
         self.gmail.users().messages().get.side_effect = lambda **kw: read(kw['format'])
         with patch.object(gyb, 'options', SimpleNamespace(batch_size=100, debug=False), create=True), \
                 patch('sys.stdout', new_callable=io.StringIO):
             sizes = gyb.getSizeOfMessages(ids, self.gmail)
         self.assertEqual(sizes, dict.fromkeys(ids, 3))
-        self.assertEqual([len(batch) for batch in self.sent], [10] * 10)
-        self.assertEqual(self.now, 45)
+        self.assertEqual([len(batch) for batch in self.sent], [50, 50])
+        self.assertEqual(self.now, 25)
 
     @requires_multipart
     def test_google_client_multipart(self):

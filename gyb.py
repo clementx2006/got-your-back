@@ -237,7 +237,7 @@ Account to authenticate.')
     type=int,
     choices=list(range(1,101)),
     default=0, # default of 0 means use per action default
-    help='Maximum operations per batch (reads capped at 10, restores at 50).')
+    help='Maximum operations per batch (reads and restores capped at 50).')
   parser.add_argument('--noresume', 
     action='store_true',
     help='Optional: On restores, start from beginning. Default is to resume \
@@ -375,7 +375,7 @@ sending_gmail = ContextVar('sending_gmail', default=False)
 # Other versions use the public single-request API with the same limiter.
 BATCH_CLIENT_VERIFIED = lib_version('google-api-python-client') == '2.204.1'
 MESSAGE_WRITES = ('gmail.users.messages.import', 'gmail.users.messages.insert')
-READ_LIMIT = 10
+READ_LIMIT = 50
 IMPORT_LIMIT = 50
 
 

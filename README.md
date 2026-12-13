@@ -116,6 +116,86 @@ and [original discussion group](https://groups.google.com/group/got-your-back).
 Report fork-specific issues to [this repository](https://github.com/clementx2006/got-your-back/issues).
 Keep credentials and mailbox contents out of reports.
 
+## Gmail quota and performance
+
+Starting with 1.97+cx.2, Gmail quota and batch sizes can be
+configured without changing the source code.
+
+| Option | Default | Supported values |
+| --- | --- | --- |
+| `--quota-per-minute` | 2400 | 60–6000 quota units/minute |
+| `--batch-size` | 10 for backup; 1 for restore | 1–100, subject to action-specific caps |
+| `--stats` | Disabled | Enable optional performance statistics |
+
+The quota budget is enforced locally per GYB process using a rolling
+60-second window. It does not change Google's server-side quota.
+Other processes using the same Gmail account and API project may
+consume additional quota.
+
+Message reads and imports are capped at 50 operations per batch.
+GYB automatically splits batches when their combined quota cost
+would exceed the configured minute budget.
+
+With the verified multipart client, raw message reads cost 60
+quota units each, while minimal and metadata reads cost 20.
+Batching reduces HTTP overhead but does not reduce quota consumption.
+
+### Example configurations
+
+Retain the cx.1 performance defaults:
+
+```sh
+gyb --email user@example.com --action backup --stats
+```
+
+Reduce HTTP overhead while retaining the default quota budget:
+
+```sh
+gyb --email user@example.com --action backup --quota-per-minute 2400 --batch-size 40 --stats
+```
+
+Experiment with a higher quota budget:
+
+```sh
+gyb --email user@example.com --action backup --quota-per-minute 3600 --batch-size 30 --stats
+```
+
+Higher quota settings may trigger Gmail throttling. Larger batches
+may increase peak memory use, especially for messages with large
+attachments. The existing retry and backoff policies remain in place.
+Use `--memory-limit` when appropriate; size estimation requires
+additional Gmail requests.
+
+The default quota and backup batch size are unchanged from cx.1.
+No database migration is required.
+
+### Performance statistics
+
+The optional `--stats` flag reports per-invocation statistics to
+standard error, including:
+
+- Configured quota and requested batch size.
+- Locally accounted Gmail quota units and reservations.
+- Time spent waiting in the quota limiter.
+- GYB retry rounds and observed rate-limit results.
+- Successfully backed-up messages and refreshed labels.
+- Elapsed time and average backup throughput.
+
+Statistics include locally accounted authentication replays and
+retry requests. They do not represent Google's measured quota usage.
+Retry rounds count GYB-level retries, not internal HTTP replays.
+Rate-limit results count affected request results, which may differ
+from the number of HTTP errors.
+
+Average quota utilisation is reported for runs lasting at least
+60 seconds and can exceed 100% over finite observation periods.
+
+Statistics are not stored in the backup database and require no
+additional Gmail requests. Failed or interrupted operations also
+report statistics when normal exception handling remains possible.
+
+Detailed restore completion statistics are not included in cx.2.
+
 ## Version and update policy
 
 - Append the [PEP 440 local version](https://packaging.python.org/en/latest/specifications/version-specifiers/#local-version-identifiers)

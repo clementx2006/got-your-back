@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.97+cx.2 (unreleased)
+
+Configurable Gmail quota and performance controls, building on cx.1.
+
+### Performance and quota
+
+- Add `--quota-per-minute` with a default of 2400 and an accepted
+  range of 60–6000 units per minute.
+- Split batches according to both operation count and quota cost.
+- Raise the maximum read batch size from 10 to 50 while retaining
+  the existing default of 10.
+- Preserve existing retry, backoff, authentication replay accounting
+  and per-message checkpointing behaviour.
+- Add optional `--stats` reporting for locally accounted quota,
+  limiter waiting time, retries, rate-limit results, backup progress
+  and throughput.
+
+### Compatibility
+
+- No backup database schema changes or migration requirements.
+- Existing quota and batch defaults remain unchanged.
+- macOS ARM64 remains the supported release platform.
+- Existing restore reconciliation limitations remain applicable.
+
+### Validation
+
+All 88 offline regression tests passed during development.
+Live Gmail performance benchmarking and packaged release
+verification are pending.
+
 ## 1.97+cx.1 (unreleased)
 
 First independent clementx2006 build based on GAM-team GYB 1.97.

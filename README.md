@@ -12,14 +12,106 @@ This fork builds on upstream **1.97**. The first fork release candidate is
 for the quota and backup fixes, validation history and
 [restore limitations](CHANGELOG.md#restore-reconciliation).
 
-## Getting started
+## macOS Apple Silicon only
 
-Use the [fork releases page](https://github.com/clementx2006/got-your-back/releases)
-to check for published builds. Until a build is available, use the local
-instructions below. Upstream installers and download links may install a
-different version. Keep the executable and its entire `lib/` directory together.
+**1.97+cx.1 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
+outside this release. Use a native Terminal session on an Apple Silicon Mac.
+The installer needs Python 3.9 or later, `curl`, `tar` and `lipo` (Apple Command
+Line Tools). The installed app includes its own Python runtime.
 
-For general setup and usage, see the [upstream wiki](https://github.com/GAM-team/got-your-back/wiki)
+The [fork releases page](https://github.com/clementx2006/got-your-back/releases)
+will host the archive and its SHA-256 file. Until both are published, use
+the [local build](#local-macos-arm64-build) and [archive instructions](#archive-and-sha-256).
+Use this fork's installer with the fork's assets.
+
+### Install from a published release
+
+Run these commands in zsh from the directory containing this fork's
+[`install-gyb.sh`](install-gyb.sh). After publication you can also download
+the script from the source tree at tag `v1.97+cx.1`.
+
+```sh
+zsh ./install-gyb.sh -v 1.97+cx.1
+"$HOME/bin/gyb/gyb" --short-version
+```
+
+The version should be `1.97+cx.1`. The installer verifies the archive against
+its matching `.sha256` file before extracting it into a temporary directory.
+It checks for an ARM64 executable and runs `--short-version` in staging and
+again at the final path. A missing, malformed or incorrect checksum stops
+the install. Obtain both files from a trusted release. A matching checksum
+alone cannot authenticate the publisher.
+
+The installer leaves shell profiles unchanged. To run `gyb` by name, add
+the following line to `~/.zshrc` and open a new Terminal window.
+
+```sh
+export PATH="$HOME/bin/gyb:$PATH"
+```
+
+For a **new account**, follow the [upstream setup guide](https://github.com/GAM-team/got-your-back/wiki)
+to create a Google project and authorise GYB. The installer never starts
+Google setup or prompts for credentials.
+
+### Upgrade an existing installation
+
+Stop running GYB jobs first. Use the same installation parent as before.
+For the default location, the following command installs the latest stable
+fork release. Add `-v 1.97+cx.1` to request this specific version.
+
+```sh
+zsh ./install-gyb.sh -l
+"$HOME/bin/gyb/gyb" --short-version
+```
+
+For a custom location, `-d` takes the **parent** of the `gyb/` folder. Quote
+paths containing spaces. This example upgrades `~/My Tools/gyb/gyb`.
+
+```sh
+zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.1
+"$HOME/My Tools/gyb/gyb" --short-version
+```
+
+Existing users can continue using their OAuth files without repeating setup.
+Keep using the same `--config-folder` and `--local-folder` options if you
+previously supplied them. The installer replaces only the executable, the
+bundled `lib/` runtime and release documentation and requirements files.
+Keep personal files outside those reserved paths. Configuration, OAuth files
+and backups alongside the executable stay in place.
+
+If installation fails, the installer returns a nonzero status. It restores
+the previous bundle if the final check fails. An uncatchable interruption
+such as power loss can leave a partial upgrade. If `.gyb-previous` remains
+beside `gyb/`, keep it for recovery and inspect both directories before
+retrying.
+
+### Manual archive installation
+
+Download these two files from the same fork release into one folder, keeping
+their names unchanged.
+
+- `gyb-1.97+cx.1-macos-aarch64.tar.xz`
+- `gyb-1.97+cx.1-macos-aarch64.tar.xz.sha256`
+
+To install the downloaded archive offline, run this from the directory
+containing the installer. It uses the adjacent checksum file and the same
+staging and rollback checks as an online install. You can also use this
+command with a locally built archive.
+
+```sh
+zsh ./install-gyb.sh -v 1.97+cx.1 --archive "$HOME/Downloads/gyb-1.97+cx.1-macos-aarch64.tar.xz"
+"$HOME/bin/gyb/gyb" --short-version
+```
+
+For a manual **fresh install without the script**, run `shasum -a 256` on
+the archive and compare the full digest and filename to the single entry in
+the checksum file. Stop if either differs or the checksum file is absent
+or malformed. Extract the verified archive into an empty folder, run
+`./gyb/gyb --short-version` there and confirm `1.97+cx.1`. Move the entire
+`gyb/` folder, including `lib/`, into an unused destination and verify the
+version again. Use the installer for upgrades to avoid overwriting user data.
+
+For general usage, see the [upstream wiki](https://github.com/GAM-team/got-your-back/wiki)
 and [original discussion group](https://groups.google.com/group/got-your-back).
 Report fork-specific issues to [this repository](https://github.com/clementx2006/got-your-back/issues).
 Keep credentials and mailbox contents out of reports.
@@ -34,15 +126,9 @@ Keep credentials and mailbox contents out of reports.
   releases returned by the fork API. They ignore drafts, prereleases, plain
   upstream versions and unrelated suffixes. `1.97+cx.10` sorts after `1.97+cx.2`.
   Create `noupdatecheck.txt` in the configuration folder to skip automatic checks.
-- The standalone `install-gyb.sh` uses Python 3 and the fork's release assets.
-  Its default selection uses the same numeric ordering. An explicit version
-  such as `-v 1.97+cx.1` requires a matching published tag and platform archive.
-- PyInstaller preserves the display version in Windows string resources and
-  encodes major, minor, patch and fork revision as four integers, each at most
-  65535. For this build the tuple is `(1, 97, 0, 1)`. Inno Setup reads both
-  values from the executable for its [numeric](https://jrsoftware.org/ishelp/topic_setup_versioninfoversion.htm)
-  and [textual](https://jrsoftware.org/ishelp/topic_setup_versioninfotextversion.htm)
-  metadata. Windows packaging still needs native testing.
+- The installer uses the same numeric ordering for stable fork releases.
+  Each release needs a matching `macos-aarch64.tar.xz` archive and its
+  `.sha256` file. Pinned versions can have an optional leading `v`.
 
 ## Local macOS ARM64 build
 

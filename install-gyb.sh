@@ -1,342 +1,202 @@
-#!/usr/bin/env bash
-
-usage()
-{
-cat << EOF
-GYB installation script.
-
-OPTIONS:
-   -h      show help.
-   -d      Directory where gyb folder will be installed. Default is \$HOME/bin/
-   -a      Architecture to install (i686, x86_64, armv7l, aarch64). Default is to detect your arch with "uname -m".
-   -o      OS we are running (linux, osx). Default is to detect your OS with "uname -s".
-   -l      Just upgrade GYB to latest version. Skips project creation and auth.
-   -p      Profile update (true, false). Should script add gyb command to environment. Default is true.
-   -u      Admin user email address to use with GYB. Default is to prompt.
-   -r      Regular user email address. Used to test service account access to user data. Default is to prompt.
-   -v      Version to install (latest, prerelease, draft, 1.97+cx.1). Default is latest.
-EOF
-}
-
-
-target_dir="$HOME/bin"
-myarch=$(uname -m)
-myos=$(uname -s)
-osversion=""
-update_profile=true
-upgrade_only=false
-gybversion="latest"
-adminuser=""
-regularuser=""
-glibc_vers="2.35"
-
-while getopts "hd:a:o:b:lp:u:r:v:" OPTION
-do
-     case $OPTION in
-         h) usage; exit;;
-         d) target_dir="$OPTARG";;
-         a) myarch="$OPTARG";;
-         o) myos="$OPTARG";;
-         b) osversion="$OPTARG";;
-         l) upgrade_only=true;;
-         p) update_profile="$OPTARG";;
-         u) adminuser="$OPTARG";;
-         r) regularuser="$OPTARG";;
-         v) gybversion="$OPTARG";;
-         ?) usage; exit;;
-     esac
-done
-
-# remove possible / from end of target_dir
-target_dir=${target_dir%/}
-
-update_profile() {
-	[ -f "$1" ] || return 1
-
-	grep -F "$alias_line" "$1" > /dev/null 2>&1
-	if [ $? -ne 0 ]; then
-                echo_yellow "Adding gyb alias to profile file $1."
-		echo -e "\n$alias_line" >> "$1"
-        else
-          echo_yellow "gyb alias already exists in profile file $1. Skipping add."
-	fi
-}
-
-echo_red()
-{
-echo -e "\x1B[1;31m$1"
-echo -e '\x1B[0m'
-}
-
-echo_green()
-{
-echo -e "\x1B[1;32m$1"
-echo -e '\x1B[0m'
-}
-
-echo_yellow()
-{
-echo -e "\x1B[1;33m$1"
-echo -e '\x1B[0m'
-}
-
-version_gt()
-{
-# MacOS < 10.13 doesn't support sort -V
-echo "" | sort -V > /dev/null 2>&1
-vsort_failed=$?
-if [ "${1}" = "${2}" ]; then
-  true
-elif (( $vsort_failed != 0 )); then
-  false
-else
-  test "$(printf '%s\n' "$@" | sort -V | head -n 1)" != "$1"
-fi
-}
-
-case $myos in
-  [lL]inux)
-    myos="linux"
-    this_glibc_ver=$(ldd --version | awk '/ldd/{print $NF}')
-    echo "This Linux distribution uses glibc $this_glibc_ver"
-    useglibc="legacy"
-    for glibc_ver in $glibc_vers; do
-      if version_gt $this_glibc_ver $glibc_ver; then
-        useglibc="glibc$glibc_ver"
-        echo_green "Using GYB compiled against $useglibc"
-        break
-      fi
-    done
-    case $myarch in
-      x86_64) gybfile="linux-x86_64-$useglibc.tar.xz";;
-      arm64|aarch64) gybfile="linux-aarch64-$useglibc.tar.xz";;
-      *)
-        echo_red "ERROR: this installer currently only supports x86_64 and aarch64 architectures. Looks like you're running on $myarch. You'll need to try the Python source. Exiting."
-        exit
-    esac
-    ;;
-  [Mm]ac[Oo][sS]|[Dd]arwin)
-    if [ "$osversion" == "" ]; then
-      this_macos_ver=$(sw_vers -productVersion)
-    else
-      this_macos_ver=$osversion
-    fi
-    echo_green "You are running MacOS ${this_macos_ver} on ${myarch}"
-    case $myarch in
-      arm64|aarch64) gybfile="macos-aarch64.tar.xz";;
-      *)
-        echo_red "ERROR: this installer currently supports Apple Silicon (M1+) devices only. Looks like you're running on $myarch. Exiting"
-	exit
-    esac
-    ;;
-  *)
-    echo_red "Sorry, this installer currently only supports Linux and MacOS. Looks like you're runnning on $myos. Exiting."
-    exit
-    ;;
-esac
-
-repo="clementx2006/got-your-back"
-release_url="https://api.github.com/repos/$repo/releases"
-case "$gybversion" in
-  latest|prerelease|draft) release_url="$release_url?per_page=100";;
-  *)
-    gybversion=${gybversion#v}
-    release_url="$release_url/tags/v$gybversion";;
-esac
-
-if [ -z ${GHCLIENT+x} ]; then
-  check_type="unauthenticated"
-else
-  check_type="authenticated"
-fi
-
-echo_yellow "Checking GitHub URL $release_url for $gybversion GYB release ($check_type)..."
-release_json=$(curl -fsS $GHCLIENT "$release_url") || exit 1
-
-# The standalone installer runs before GYB or packaging is installed.
-# For numeric X.Y[.Z]+cx.N tags, tuple ordering matches PEP 440.
-pycode=$(cat <<'PY'
+#!/bin/sh
+# Standalone installer. No GYB imports, account setup or shell profile edits.
+exec python3 -I - "$@" <<'PY'
+import argparse
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 
-requested, platform, repo = sys.argv[1:]
-releases = json.load(sys.stdin)
-if not isinstance(releases, list):
-    releases = [releases]
-candidates = {}
-for release in releases:
-    tag = release.get('tag_name') or ''
-    match = re.fullmatch(r'v([0-9]+)\.([0-9]+)(?:\.([0-9]+))?\+cx\.([1-9][0-9]*)', tag)
+REPO = 'clementx2006/got-your-back'
+VERSION = r'([0-9]+)\.([0-9]+)(?:\.([0-9]+))?\+cx\.([1-9][0-9]*)'
+SUFFIX = '-macos-aarch64.tar.xz'
+# Everything else beside the executable belongs to the user.
+BUNDLE = ('lib', 'LICENSE', 'README.md', 'CHANGELOG.md', 'requirements.txt',
+          'requirements-macos-arm64.txt', 'gyb')
+
+
+def download(url, output):
+    subprocess.run(['curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir',
+                    '=https', '-o', str(output), url], check=True)
+
+
+def fetch_release(work, requested):
+    api = f'https://api.github.com/repos/{REPO}/releases'
+    url = api + ('?per_page=100' if requested == 'latest' else '/tags/v' + requested)
+    download(url, work / 'release.json')
+    data = json.loads((work / 'release.json').read_bytes())
+    candidates = {}
+    for release in data if isinstance(data, list) else [data]:
+        if not isinstance(release, dict) or release.get('draft') or release.get('prerelease'):
+            continue
+        tag = release.get('tag_name')
+        match = re.fullmatch('v' + VERSION, tag) if isinstance(tag, str) else None
+        if match and requested in ('latest', tag[1:]):
+            # Numeric X.Y[.Z]+cx.N tags sort in PEP 440 order without third-party packages.
+            candidates[tuple(map(int, match.groups('0')))] = release
+    if not candidates:
+        raise ValueError('No matching stable GYB fork release')
+    release = candidates[max(candidates)]
+    tag = release['tag_name']
+    name = 'gyb-' + tag[1:] + SUFFIX
+    assets = release.get('assets')
+    if not isinstance(assets, list):
+        raise ValueError('Missing release assets')
+    for filename in (name + '.sha256', name):
+        expected = f'https://github.com/{REPO}/releases/download/{tag}/{filename}'
+        urls = [asset.get('browser_download_url') for asset in assets
+                if isinstance(asset, dict) and asset.get('name') == filename]
+        if len(urls) != 1 or not isinstance(urls[0], str) or urls[0].replace('%2B', '+') != expected:
+            raise ValueError('Missing or invalid fork asset ' + filename)
+        download(urls[0], work / filename)
+    return work / name, tag[1:]
+
+
+def verify_archive(archive):
+    # Accept one shasum record naming exactly this archive, never a list of paths.
+    checksum = archive.with_name(archive.name + '.sha256').read_text(encoding='ascii')
+    match = re.fullmatch(r'([0-9a-fA-F]{64}) [ *]' + re.escape(archive.name) + r'\n?', checksum)
     if not match:
-        continue
-    if requested in ('latest', 'draft', 'prerelease'):
-        if bool(release.get('draft')) != (requested == 'draft'):
-            continue
-        if requested == 'latest' and release.get('prerelease'):
-            continue
-    elif tag != 'v' + requested:
-        continue
-    candidates[tuple(map(int, match.groups('0')))] = release
+        raise ValueError('Malformed SHA-256 checksum for ' + archive.name)
+    digest = hashlib.sha256()
+    with archive.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    if digest.hexdigest() != match[1].lower():
+        raise ValueError('SHA-256 mismatch for ' + archive.name)
 
-if not candidates:
-    sys.exit('No matching GYB fork release')
-release = candidates[max(candidates)]
-tag = release['tag_name']
-name = 'gyb-{}-{}'.format(tag[1:], platform)
-expected = 'https://github.com/{}/releases/download/{}/{}'.format(repo, tag, name)
-for asset in release.get('assets', []):
-    url = asset.get('browser_download_url', '')
-    if asset.get('name') == name and url.replace('%2B', '+') == expected:
-        print(name, url)
-        break
-else:
-    sys.exit('No matching fork asset for ' + name)
+
+def check_version(app, version):
+    exe = app / 'gyb'
+    if not exe.is_file() or exe.is_symlink() or not os.access(exe, os.X_OK):
+        raise ValueError(f'Missing or invalid executable at {exe}')
+    result = subprocess.run([str(exe), '--short-version'], check=True, timeout=30,
+                            stdout=subprocess.PIPE, text=True)
+    if result.stdout.rstrip('\n') != version:
+        raise ValueError(f'Expected {version} from {exe}, got {result.stdout!r}')
+
+
+def stage(work, archive, version):
+    verify_archive(archive)
+    unpack = work / 'unpack'
+    unpack.mkdir()
+    subprocess.run(['tar', '-xJf', str(archive), '-C', str(unpack)], check=True)
+    app = unpack / 'gyb'
+    if app.is_symlink() or not app.is_dir() or not (app / 'lib').is_dir():
+        raise ValueError('Expected a gyb/ application with a bundled lib/ directory')
+    for item in app.iterdir():
+        if item.name not in BUNDLE or item.is_symlink() or (item.name != 'lib' and not item.is_file()):
+            raise ValueError('Unexpected application entry ' + item.name)
+    # PyInstaller uses relative symlinks within its bundled Python framework.
+    lib = app / 'lib'
+    for item in lib.rglob('*'):
+        if item.is_symlink() and (item.readlink().is_absolute() or
+                                  not item.resolve(strict=True).is_relative_to(lib)):
+            raise ValueError('Invalid library symlink ' + str(item))
+    subprocess.run(['lipo', '-verify_arch', 'arm64', str(app / 'gyb')], check=True)
+    check_version(app, version)
+    return app
+
+
+def install(app, target, version):
+    if target.is_symlink():
+        raise ValueError(f'Refusing to replace a symlink at {target}')
+    if not target.exists():
+        app.rename(target)
+        try:
+            check_version(target, version)
+        except BaseException:
+            target.rename(app)
+            raise
+        return
+
+    # Rename only known bundle entries on the same volume. Never copy the user's
+    # configuration, credentials or mailbox tree into a temporary directory.
+    names = [name for name in BUNDLE if (app / name).exists()]
+    if not target.is_dir():
+        raise ValueError(f'Expected an installation directory at {target}')
+    if not (target / 'gyb').is_file() and any((target / name).exists() for name in names):
+        raise ValueError(f'Refusing to overwrite an unrelated installation at {target}')
+    for name in names:
+        live = target / name
+        expected_type = live.is_dir() if name == 'lib' else live.is_file()
+        if live.is_symlink() or (live.exists() and not expected_type):
+            raise ValueError(f'Unexpected installation entry at {live}')
+    previous = target.parent / '.gyb-previous'
+    # Keep rollback files outside automatic cleanup in case recovery itself fails.
+    previous.mkdir(mode=0o700)
+    try:
+        for name in names:
+            live = target / name
+            if live.exists():
+                live.rename(previous / name)
+            (app / name).rename(live)
+        check_version(target, version)
+    except BaseException:
+        for name in reversed(names):
+            if not (app / name).exists():
+                (target / name).rename(app / name)
+            if (previous / name).exists():
+                (previous / name).rename(target / name)
+        previous.rmdir()
+        raise
+    shutil.rmtree(previous)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='install-gyb.sh', description='Install GYB for Apple Silicon')
+    parser.add_argument('-d', type=Path, default=Path.home() / 'bin', help='parent of gyb/ (default ~/bin)')
+    parser.add_argument('-v', default='latest', help='stable fork version, e.g. 1.97+cx.1 (default latest)')
+    parser.add_argument('-l', action='store_true', help='upgrade without setup (all installs skip setup)')
+    parser.add_argument('-p', choices=['false'], help=argparse.SUPPRESS)
+    parser.add_argument('--archive', type=Path, help='local archive with adjacent .sha256 file')
+    args = parser.parse_args()
+    if sys.version_info < (3, 9):
+        parser.error('Python 3.9 or newer is required')
+    if sys.platform != 'darwin' or os.uname().machine != 'arm64':
+        parser.error('This release requires native macOS on Apple Silicon')
+    requested = args.v.removeprefix('v')
+    if args.v != 'latest' and not re.fullmatch(VERSION, requested):
+        parser.error('Expected latest or a fork version such as 1.97+cx.1')
+
+    parent = args.d.expanduser().resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    target = parent / 'gyb'
+    with tempfile.TemporaryDirectory(prefix='.gyb-install-', dir=parent) as tmp:
+        work = Path(tmp)
+        if args.archive:
+            name = args.archive.name
+            version = name.removeprefix('gyb-').removesuffix(SUFFIX)
+            if (not re.fullmatch(VERSION, version) or name != 'gyb-' + version + SUFFIX
+                    or requested not in ('latest', version)):
+                parser.error('Archive name does not match the requested macOS fork version')
+            # Verify and extract the same private copy, even if the original changes.
+            archive = work / name
+            shutil.copyfile(args.archive, archive)
+            shutil.copyfile(str(args.archive) + '.sha256', str(archive) + '.sha256')
+        else:
+            archive, version = fetch_release(work, requested)
+        app = stage(work, archive, version)
+        install(app, target, version)
+    print(f'Installed GYB {version} at {target / "gyb"}')
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGHUP, interrupted)
+signal.signal(signal.SIGTERM, interrupted)
+try:
+    main()
+except KeyboardInterrupt:
+    sys.exit('Installation interrupted')
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    sys.exit(f'Installation failed: {error}')
 PY
-)
-asset=$(printf '%s' "$release_json" | python3 -c "$pycode" "$gybversion" "$gybfile" "$repo") || exit 1
-read -r name browser_download_url <<< "$asset"
-temp_archive_dir=$(mktemp -d 2>/dev/null || mktemp -d -t 'mytmpdir') || exit 1
-echo_yellow "Downloading file $name from $browser_download_url to $temp_archive_dir ($check_type)..."
-curl -fsSL $GHCLIENT -o "$temp_archive_dir/$name" "$browser_download_url" || exit 1
-
-mkdir -p "$target_dir"
-
-echo_yellow "Extracting archive to $target_dir"
-tar xf "$temp_archive_dir/$name" -C "$target_dir"
-rc=$?
-if (( $rc != 0 )); then
-  echo_red "ERROR: extracting the GYB archive with tar failed with error $rc. Exiting."
-  exit
-else
-  echo_green "Finished extracting GYB archive."
-fi
-
-if [ "$upgrade_only" = true ]; then
-  echo_green "Here's information about your GYB upgrade:"
-  "$target_dir/gyb/gyb" --version
-  rc=$?
-  if (( $rc != 0 )); then
-    echo_red "ERROR: Failed running GYB for the first time with $rc. Please report this error to GYB mailing list. Exiting."
-    exit
-  fi
-
-  echo_green "GYB upgrade complete!"
-  exit
-fi
-
-# Update profile to add gyb command
-if [ "$update_profile" = true ]; then
-  alias_line="export PATH=$PATH:$target_dir/gyb"
-  if [ "$myos" == "linux" ]; then
-    update_profile "$HOME/.bashrc" || update_profile "$HOME/.bash_profile"
-  elif [ "$myos" == "osx" ]; then
-    update_profile "$HOME/.profile" || update_profile "$HOME/.bash_profile"
-  fi
-else
-  echo_yellow "skipping profile update."
-fi
-
-while [ ! -f "$target_dir/gyb/nobrowser.txt" ]; do
-  read -p "Can you run a full browser on this machine? (usually Y for MacOS, N for Linux if you SSH into this machine) " yn
-  case $yn in
-    [Yy]*)
-      break
-      ;;
-    [Nn]*)
-      touch "$target_dir/gyb/nobrowser.txt" > /dev/null 2>&1
-      break
-      ;;
-    *)
-      echo_red "Please answer yes or no."
-      ;;
-  esac
-done
-echo
-
-if [ "$adminuser" == "" ]; then
-  read -p "Please enter your email address: " adminuser
-fi
-
-project_created=false
-while true; do
-  "$target_dir/gyb/gyb" --action create-project --email $adminuser
-  rc=$?
-  if (( $rc == 0 )); then
-    echo_green "Project creation complete."
-    project_created=true
-    break
-  else
-    echo_red "Project creation failed. Trying again."
-  fi
-done
-
-admin_authorized=false
-while true; do
-  read -p "Do you want to authorize GYB to backup email for $adminuser? (yes or no) " yn
-  case $yn in
-    [Yy]*)
-      "$target_dir/gyb/gyb" --action quota --email $adminuser
-      rc=$?
-      if (( $rc == 0 )); then
-        echo_green "User authorization complete."
-        admin_authorized=true
-        break
-      else
-        echo_red "User authorization failed. Trying again. Say N to skip user authorization."
-      fi
-      ;;
-     [Nn]*)
-       echo -e "\nYou can authorize a user later by running:\n\ngyb --action quota --email $adminuser\n"
-       break
-       ;;
-     *)
-       echo_red "Please answer yes or no."
-       ;;
-  esac
-done
-
-service_account_authorized=false
-while $project_created; do
-  read -p "Are you ready to authorize GYB to backup and restore Google Workspace user email? (yes or no) " yn
-  case $yn in
-    [Yy]*)
-      if [ "$regularuser" == "" ]; then
-        read -p "Please enter the email address of a regular Google Workspace user: " regularuser
-      fi
-      echo_yellow "Great! Checking service account scopes.This will fail the first time. Follow the steps to authorize and retry. It can take a few minutes for scopes to PASS after they've been authorized in the admin console."
-      "$target_dir/gyb/gyb" --email $regularuser --action check-service-account
-      rc=$?
-      if (( $rc == 0 )); then
-        echo_green "Service account authorization complete."
-        service_account_authorized=true
-        break
-      else
-        echo_red "Service account authorization failed. Confirm you entered the scopes correctly in the admin console. It can take a few minutes for scopes to PASS after they are entered in the admin console so if you're sure you entered them correctly, go grab a coffee and then hit Y to try again. Say N to skip admin authorization."
-      fi
-      ;;
-     [Nn]*)
-       echo -e "\nYou can authorize a service account later by running:\n\ngyb --email $regularuser --action check-service-account\n"
-       break
-       ;;
-     *)
-       echo_red "Please answer yes or no."
-       ;;
-  esac
-done
-
-echo_green "Here's information about your new GYB installation:"
-"$target_dir/gyb/gyb" --version
-rc=$?
-if (( $rc != 0 )); then
-  echo_red "ERROR: Failed running GYB for the first time with $rc. Please report this error to GYB mailing list. Exiting."
-  exit
-fi
-
-echo_green "GYB installation and setup complete!"
-if [ "$update_profile" = true ]; then
-  echo_green "Please restart your terminal shell or to get started right away run:\n\n$target_dir/gyb/gyb"
-fi
-
-# Clean up after ourselves even if we are killed with CTRL-C
-trap "rm -rf $temp_archive_dir" EXIT

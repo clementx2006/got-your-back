@@ -47,7 +47,15 @@ A total of 4678 message downloads and 2776 label refreshes
 were completed during live testing.
 
 The default quota remains 2400 and the default backup batch
-size remains 10. Packaged release verification is pending.
+size remains 10.
+
+The standalone macOS ARM64 build passed executable architecture,
+local code signature, version consistency and command-line help
+verification. All 88 offline regression tests passed after the
+version bump. The uncompressed application occupies approximately
+40 MB.
+
+The application is ad hoc signed, not Apple-notarised.
 
 ## 1.97+cx.1 (2026-12-13)
 

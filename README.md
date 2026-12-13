@@ -321,27 +321,17 @@ COPYFILE_DISABLE=1 tar -cJf "$out/$archive" -C "$out/stage" gyb
 echo "$out/$archive"
 ```
 
-## GitHub Actions review
+## Automated builds
 
-These recommendations apply to the inherited workflows. They have not been applied.
+The macOS ARM64 release workflow builds, tests and generates signed
+build attestations for release artifacts.
 
-- In [build.yml](.github/workflows/build.yml), start with a read-only, offline
-  test job for pull requests and pushes. Pin actions to reviewed commits,
-  replace `actions/checkout@master` and the upstream custom Python setup with
-  pinned tooling, and review the external Windows ARM64 wheels before use.
-  Run the full unit suite and smoke-test `--short-version` and `--help`.
-  Keep the GAM-team live API job and credential decryption out of fork builds.
-- Build ARM64 macOS artifacts with the local recipe. Skip certificate import,
-  the Jay Lee identity and Apple notarisation. For Windows, skip Certum setup,
-  signing, verification and teardown. Start with ZIPs. An unsigned Inno Setup
-  path would also need conditional `SignTool` and `SignedUninstaller` directives.
-  Test each additional platform independently before distributing binaries.
-- Include the license, changelog and checksums with artifacts. Restrict
-  attestation and identity permissions to trusted jobs. Separate publication
-  from builds. The inherited publish job runs on pushes and manual dispatch,
-  sends files to VirusTotal and creates a date-tagged draft. Replace it with
-  an explicitly authorised release job that checks the tag against
-  `v` plus the built version. Keep external scanning separately opt-in.
-- [get-cacerts.yaml](.github/workflows/get-cacerts.yaml) schedules direct
-  commits and pushes. Prefer a reviewed bundle diff with download and
-  certificate validation before updating the trusted roots.
+Archives produced by this workflow can be verified using their SHA-256 checksums
+and GitHub CLI:
+
+```sh
+gh attestation verify FILE -R clementx2006/got-your-back
+```
+
+See the [release workflow](.github/workflows/release.yml)
+for implementation details.

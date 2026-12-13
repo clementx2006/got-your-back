@@ -27,10 +27,29 @@ Configurable Gmail quota and performance controls, building on cx.1.
 ### Validation
 
 All 88 offline regression tests passed during development.
-Live Gmail performance benchmarking and packaged release
-verification are pending.
 
-## 1.97+cx.1 (unreleased)
+Live validation completed successfully:
+
+- Six independent 317-message backups across different quota
+  and batch settings.
+- Matching message IDs and SHA-256 hashes across all six backups,
+  with no missing or duplicate files or database UID discrepancies.
+- Successful recovery from 44 rate-limited results in the
+  batch-40 benchmark.
+- Maximum configured quota of 6000 tested without observed throttling.
+- Sustained backup of 2776 messages at 4800 quota units/minute
+  and batch size 10, achieving 4785 messages/hour.
+- Incremental refresh of all 2776 messages without new downloads.
+- Zero retries or observed rate-limit results in both sustained
+  and incremental runs.
+
+A total of 4678 message downloads and 2776 label refreshes
+were completed during live testing.
+
+The default quota remains 2400 and the default backup batch
+size remains 10. Packaged release verification is pending.
+
+## 1.97+cx.1 (2026-12-13)
 
 First independent clementx2006 build based on GAM-team GYB 1.97.
 The quota and integrity changes below were merged at

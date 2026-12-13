@@ -111,6 +111,77 @@ class QuotaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.limiter.acquire(2500)
 
+    def test_configurable_quota(self):
+        self.assertEqual(gyb.GmailLimiter().budget, 2400)
+        for budget in (60, 1200, 2400, 3600, 6000):
+            self.assertEqual(gyb.GmailLimiter(budget).budget, budget)
+        for budget in (0, -1, 59, 6001):
+            with self.assertRaises(ValueError):
+                gyb.GmailLimiter(budget)
+
+    def test_quota_cli(self):
+        self.assertEqual(
+            gyb.SetupOptionParser([]).quota_per_minute, 2400)
+        for budget in (60, 1200, 3600, 6000):
+            options = gyb.SetupOptionParser(
+                ['--quota-per-minute', str(budget)])
+            self.assertEqual(options.quota_per_minute, budget)
+        for budget in ('0', '-1', '59', '6001', 'abc', '1.5'):
+            with self.assertRaises(SystemExit):
+                gyb.SetupOptionParser(
+                    ['--quota-per-minute', budget])
+
+    def test_quota_batch_splitting(self):
+        requests = {
+            'a': read(),
+            'b': read('minimal'),
+            'c': read('metadata'),
+            'd': read(),
+        }
+        batches = list(gyb.quotaBatches(requests, 10, 100))
+        self.assertEqual(
+            [list(batch) for batch in batches],
+            [['a', 'b', 'c'], ['d']])
+        for batch in batches:
+            self.assertLessEqual(
+                sum(gyb.gmailCost(r) for r in batch.values()), 100)
+
+    def test_low_quota_dispatch(self):
+        self.limiter.budget = 60
+        self.results = [
+            {'a': {'id': 'a'}},
+            {'b': {'id': 'b'}},
+            {'c': {'id': 'c'}},
+        ]
+        callback = Mock()
+        count = gyb.executeReadBatch(
+            self.gmail,
+            {'a': read(), 'b': read(), 'c': read()},
+            callback)
+        self.assertEqual(count, 3)
+        self.assertEqual(self.sent, [['a'], ['b'], ['c']])
+        self.assertEqual(self.now, 120)
+        self.assertEqual(callback.call_count, 3)
+
+    def test_cli_applies_quota_budget(self):
+        self.messages('a', 'b')
+        self.results = [
+            {'a': {'id': 'a', 'raw': 'YQ==',
+                   'internalDate': '1000'}},
+            {'b': {'id': 'b', 'raw': 'Yg==',
+                   'internalDate': '1000'}},
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup',
+                     '--quota-per-minute', '60')
+            self.assertEqual(
+                len(list(Path(folder).rglob('*.eml'))), 2)
+
+        self.assertIs(gyb.gmail_limiter, self.limiter)
+        self.assertEqual(self.limiter.budget, 60)
+        self.assertEqual(self.sent, [['a'], ['b']])
+        self.assertEqual(self.now, 120)
+
     def test_partial_retry(self):
         self.results = [{'a': {'id': 'a'}, 'b': error(403, 'rateLimitExceeded')},
                         {'b': error(429)}, {'b': {'id': 'b'}}]

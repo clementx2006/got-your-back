@@ -226,6 +226,11 @@ Account to authenticate.')
     dest='spamtrash',
     action='store_true',
     help='Optional: Include Spam and Trash folders in backup, estimate and count actions. This is always enabled for purge.')
+  parser.add_argument('--quota-per-minute',
+    type=int,
+    default=DEFAULT_GMAIL_QUOTA,
+    metavar='UNITS',
+    help='Gmail quota budget per minute (60-6000; default: 2400).')
   parser.add_argument('--batch-size',
     dest='batch_size',
     metavar='{1 - 100}',
@@ -304,7 +309,10 @@ where last restore left off.')
   parser.add_argument('--help',
     action='help',
     help='Display this message.')
-  return parser.parse_args(argv)
+  parsed = parser.parse_args(argv)
+  if not MIN_GMAIL_QUOTA <= parsed.quota_per_minute <= MAX_GMAIL_QUOTA:
+    parser.error('--quota-per-minute must be between 60 and 6000')
+  return parsed
 
 # from:
 # https://developers.google.com/workspace/gmail/api/guides/quotas
@@ -322,11 +330,18 @@ GOOGLEQUOTAS = {
 }
 
 
+DEFAULT_GMAIL_QUOTA = 2400
+MIN_GMAIL_QUOTA = 60
+MAX_GMAIL_QUOTA = 6000
+
+
 class GmailLimiter:
   """Pace dispatches and enforce a rolling minute even across batch sizes."""
-  budget = 2400
 
-  def __init__(self):
+  def __init__(self, budget=DEFAULT_GMAIL_QUOTA):
+    if not MIN_GMAIL_QUOTA <= budget <= MAX_GMAIL_QUOTA:
+      raise ValueError("Invalid Gmail quota budget")
+    self.budget = budget
     self.lock = threading.Lock()
     self.history = deque()
     self.ready = 0
@@ -1056,15 +1071,29 @@ def sendGmailBatch(gmail, requests):
   return results
 
 
+def quotaBatches(requests, limit, budget):
+  """Split requests without exceeding count or quota limits."""
+  pending = {}
+  units = 0
+  for key, request in requests.items():
+    cost = gmailCost(request)
+    if cost > budget:
+      raise ValueError("Gmail request exceeds the minute budget")
+    if pending and (len(pending) >= limit or units + cost > budget):
+      yield pending
+      pending = {}
+      units = 0
+    pending[key] = request
+    units += cost
+  if pending:
+    yield pending
+
+
 def gmailBatchResults(gmail, requests, limit, may_retry):
   """Yield each resolved request once, before waiting for unresolved ones."""
   if not BATCH_CLIENT_VERIFIED:
     limit = 1  # Checkpoint each response before sending the next request.
-  items = iter(requests.items())
-  while True:
-    pending = dict(islice(items, limit))
-    if not pending:
-      return
+  for pending in quotaBatches(requests, limit, gmail_limiter.budget):
     for attempt in range(1, MAX_ATTEMPTS + 1):
       results = sendGmailBatch(gmail, pending)
       # A success callback can itself need Gmail (e.g. an uncached label).
@@ -2401,6 +2430,7 @@ def convert_timestamp(val):
 def main(argv):
   global options, gmail
   options = SetupOptionParser(argv)
+  gmail_limiter.budget = options.quota_per_minute
   if options.debug:
     httplib2.debuglevel = 4
 

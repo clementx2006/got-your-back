@@ -225,6 +225,88 @@ class QuotaTests(unittest.TestCase):
                     ids)
                 self.assertEqual(self.results, [])
 
+    def parse_stats(self, output):
+        return dict(
+            (key.strip(), value.strip())
+            for key, value in (
+                line.split(':', 1)
+                for line in output.splitlines()
+                if ':' in line))
+
+    def test_stats_backup_with_retry(self):
+        self.messages('a', 'b')
+        self.results = [
+            {'a': {'id': 'a', 'raw': 'YQ==',
+                   'internalDate': '1000'},
+             'b': error(429)},
+            {'b': {'id': 'b', 'raw': 'Yg==',
+                   'internalDate': '1000'}},
+        ]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch('sys.stderr', new_callable=io.StringIO) as output:
+            self.cli(folder, 'backup', '--stats')
+
+        stats = self.parse_stats(output.getvalue())
+        self.assertEqual(stats['Status'], 'completed')
+        self.assertEqual(stats['Quota budget/min'], '2400')
+        self.assertEqual(stats['Accounted quota units'], '185')
+        self.assertEqual(stats['Quota reservations'], '3')
+        self.assertEqual(stats['Messages backed up'], '2')
+        self.assertEqual(stats['GYB retry rounds'], '1')
+        self.assertEqual(stats['Rate-limit results'], '1')
+        self.assertIsNone(gyb.run_stats.get())
+
+    def test_stats_survive_quota_history_expiry(self):
+        self.messages('a', 'b')
+        self.results = [
+            {'a': {'id': 'a', 'raw': 'YQ==',
+                   'internalDate': '1000'}},
+            {'b': {'id': 'b', 'raw': 'Yg==',
+                   'internalDate': '1000'}},
+        ]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch('sys.stderr', new_callable=io.StringIO) as output:
+            self.cli(folder, 'backup', '--stats',
+                     '--quota-per-minute', '60')
+
+        stats = self.parse_stats(output.getvalue())
+        self.assertEqual(stats['Accounted quota units'], '125')
+        self.assertEqual(stats['Quota reservations'], '3')
+        self.assertEqual(stats['Limiter wait'], '120.0s')
+        self.assertEqual(stats['Messages backed up'], '2')
+        self.assertEqual(
+            sum(cost for _, cost in self.limiter.history), 60)
+
+    def test_stats_disabled_by_default(self):
+        self.messages()
+        with tempfile.TemporaryDirectory() as folder, \
+                patch('sys.stderr', new_callable=io.StringIO) as output:
+            self.cli(folder, 'backup')
+
+        self.assertNotIn('GYB Performance Summary',
+                         output.getvalue())
+        self.assertIsNone(gyb.run_stats.get())
+
+    def test_stats_failed_backup(self):
+        self.messages('a', 'b')
+        self.results = [
+            {'a': {'id': 'a', 'raw': 'YQ==',
+                   'internalDate': '1000'},
+             'b': error(400)},
+        ]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch('sys.stderr', new_callable=io.StringIO) as output:
+            with self.assertRaises(SystemExit):
+                self.cli(folder, 'backup', '--stats')
+            self.assertEqual(
+                len(list(Path(folder).rglob('*.eml'))), 1)
+
+        stats = self.parse_stats(output.getvalue())
+        self.assertEqual(stats['Status'], 'failed')
+        self.assertEqual(stats['Messages backed up'], '1')
+        self.assertEqual(stats['Accounted quota units'], '125')
+        self.assertIsNone(gyb.run_stats.get())
+
     def test_partial_retry(self):
         self.results = [{'a': {'id': 'a'}, 'b': error(403, 'rateLimitExceeded')},
                         {'b': error(429)}, {'b': {'id': 'b'}}]

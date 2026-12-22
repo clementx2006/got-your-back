@@ -184,7 +184,7 @@ def SetupOptionParser(argv):
 scope operation against')
   parser.add_argument('--local-folder',
     dest='local_folder',
-    help='Optional: On backup, restore, estimate, local folder to use. \
+    help='Required for verify-local. Optional on backup, restore and estimate. \
 Default is GYB-GMail-Backup-<email>',
     default='XXXuse-email-addressXXX')
   parser.add_argument('--label-restored',
@@ -2085,6 +2085,8 @@ def rewrite_line(mystring):
   print(mystring, end='\r')
 
 def ensure_integrity_table(conn):
+  # A version setting alone does not establish that the message index exists.
+  conn.execute('SELECT message_num, message_filename FROM messages LIMIT 0')
   conn.execute('''CREATE TABLE IF NOT EXISTS message_integrity (
       message_num INTEGER PRIMARY KEY,
       gmail_sha256 TEXT,
@@ -2092,17 +2094,33 @@ def ensure_integrity_table(conn):
       original_size INTEGER,
       confidence INTEGER NOT NULL DEFAULT 0,
       verified_at TIMESTAMP)''')
+  # IF NOT EXISTS also succeeds for an unrelated table with the same name.
+  columns = {row[1]: row[5] for row in conn.execute('PRAGMA table_info(message_integrity)')}
+  required = {'gmail_sha256', 'gmail_size_estimate', 'original_size', 'confidence', 'verified_at'}
+  primary_key = {name for name, pk in columns.items() if pk}
+  if not required.issubset(columns) or primary_key != {'message_num'}:
+    raise sqlite3.DatabaseError('Incompatible message_integrity table')
 
 
-def file_sha256(path):
+def file_sha256(path, expected_size):
   digest = hashlib.sha256()
+  bytes_read = 0
   with open(path, 'rb') as source:
     for block in iter(lambda: source.read(1024 * 1024), b''):
+      bytes_read += len(block)
       digest.update(block)
+  if bytes_read != expected_size:
+    raise OSError(f'Expected to read {expected_size} bytes, read {bytes_read}')
   return digest.hexdigest()
 
 
-def check_local_message(path, reference, estimate, original_size):
+def check_local_message(folder, filename, reference=None, estimate=None, original_size=None):
+  if not isinstance(filename, str) or not filename or '\x00' in filename:
+    return 0, 'invalid message filename'
+  relative = Path(filename)
+  if relative.is_absolute() or '..' in relative.parts:
+    return 0, 'invalid relative message filename'
+  path = folder / relative
   try:
     info = os.stat(path)
     if not stat.S_ISREG(info.st_mode):
@@ -2110,16 +2128,21 @@ def check_local_message(path, reference, estimate, original_size):
     size = info.st_size
     if not size:
       return -1, 'empty file'
-    if original_size is not None and size != original_size:
+    has_exact_size = isinstance(original_size, int) and original_size >= 0
+    if has_exact_size and size != original_size:
       return -1, f'exact size mismatch (expected {original_size}, found {size})'
     if reference is not None:
-      if file_sha256(path) != reference:
+      if not isinstance(reference, str) or not re.fullmatch('[0-9a-fA-F]{64}', reference):
+        return 0, 'invalid stored SHA-256'
+      if file_sha256(path, size) != reference.lower():
         return -1, 'SHA-256 mismatch'
       return 3, None
-    if estimate is not None and estimate > 0 and abs(size - estimate) * 100 <= estimate:
+    if original_size is not None and not has_exact_size:
+      return 0, 'invalid stored original size'
+    if isinstance(estimate, int) and estimate > 0 and abs(size - estimate) * 100 <= estimate:
       return 2, None
     return 1, None
-  except FileNotFoundError:
+  except (FileNotFoundError, NotADirectoryError):
     return -1, 'missing file'
   except OSError as exc:
     return 0, str(exc)
@@ -2130,15 +2153,19 @@ def verify_local(folder):
   counts = dict.fromkeys(range(-1, 4), 0)
   # mode=rw prevents creating a database when the folder is wrong.
   with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True)) as conn, conn:
+    # sqlite3 does not implicitly begin a transaction for CREATE TABLE.
+    # Include migration in the scan and prevent concurrent reference changes.
+    if not conn.in_transaction:
+      conn.execute('BEGIN IMMEDIATE')
     version = conn.execute("SELECT value FROM settings WHERE name='db_version'").fetchone()
     if version != (__db_schema_version__,):
       sys.exit('Unsupported backup database version')
     ensure_integrity_table(conn)
-    rows = conn.execute('''SELECT message_num, message_filename, gmail_sha256,
-                           gmail_size_estimate, original_size FROM messages
-                           LEFT JOIN message_integrity USING (message_num)''')
-    for num, filename, reference, estimate, original_size in rows:
-      score, reason = check_local_message(db.parent / filename, reference, estimate, original_size)
+    # Only iterate the read-only index. Each lookup finishes before we update its row.
+    for num, filename in conn.execute('SELECT message_num, message_filename FROM messages'):
+      evidence = conn.execute('''SELECT gmail_sha256, gmail_size_estimate, original_size
+                                 FROM message_integrity WHERE message_num=?''', (num,)).fetchone()
+      score, reason = check_local_message(db.parent, filename, *(evidence or ()))
       counts[score] += 1
       if reason:
         print(f'Message {num} ({filename}), confidence {score}: {reason}')
@@ -2154,19 +2181,21 @@ def verify_local(folder):
 
 
 def initializeDB(sqlconn, email):
-  ensure_integrity_table(sqlconn)
-  sqlconn.execute('''CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT);''')
-  sqlconn.execute('''INSERT INTO settings (name, value) VALUES (?, ?);''',
-       ('email_address', email))
-  sqlconn.execute('''INSERT INTO settings (name, value) VALUES (?, ?);''',
-       ('db_version', __db_schema_version__))
-  sqlconn.execute('''CREATE TABLE messages(message_num INTEGER PRIMARY KEY,
-                         message_filename TEXT,
-                         message_internaldate TIMESTAMP);''')
-  sqlconn.execute('''CREATE TABLE labels (message_num INTEGER, label TEXT);''')
-  sqlconn.execute('''CREATE TABLE uids (message_num INTEGER, uid TEXT PRIMARY KEY);''')
-  sqlconn.execute('''CREATE UNIQUE INDEX labelidx ON labels (message_num, label);''')
-  sqlconn.commit()
+  with sqlconn:
+    if not sqlconn.in_transaction:
+      sqlconn.execute('BEGIN')
+    sqlconn.execute('''CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT);''')
+    sqlconn.execute('''INSERT INTO settings (name, value) VALUES (?, ?);''',
+         ('email_address', email))
+    sqlconn.execute('''INSERT INTO settings (name, value) VALUES (?, ?);''',
+         ('db_version', __db_schema_version__))
+    sqlconn.execute('''CREATE TABLE messages(message_num INTEGER PRIMARY KEY,
+                           message_filename TEXT,
+                           message_internaldate TIMESTAMP);''')
+    sqlconn.execute('''CREATE TABLE labels (message_num INTEGER, label TEXT);''')
+    sqlconn.execute('''CREATE TABLE uids (message_num INTEGER, uid TEXT PRIMARY KEY);''')
+    sqlconn.execute('''CREATE UNIQUE INDEX labelidx ON labels (message_num, label);''')
+    ensure_integrity_table(sqlconn)
 
 def labelIdsToLabels(labelIds):
   global allLabelIds, gmail
@@ -2377,12 +2406,21 @@ def save_message(response, labels, content, *, gmail_sha256=None):
       temp.flush()
       os.fsync(temp.fileno())
     if gmail_sha256 is not None:
-      if os.path.getsize(temp.name) != len(content) or file_sha256(temp.name) != gmail_sha256:
+      if file_sha256(temp.name, len(content)) != gmail_sha256:
         raise OSError(f'Download verification failed for {uid}')
-      sqlcur.execute("""INSERT OR REPLACE INTO message_integrity
+      # An unusable optional Gmail int32 estimate must not block a verified download.
+      estimate = response.get('sizeEstimate')
+      if type(estimate) is not int or not 0 <= estimate < 2**31:
+        estimate = None
+      sqlcur.execute("""INSERT INTO message_integrity
                         (message_num, gmail_sha256, gmail_size_estimate, original_size,
-                         confidence, verified_at) VALUES (?, ?, ?, ?, 3, CURRENT_TIMESTAMP)""",
-                     (message_num, gmail_sha256, response.get('sizeEstimate'), len(content)))
+                         confidence, verified_at) VALUES (?, ?, ?, ?, 3, CURRENT_TIMESTAMP)
+                        ON CONFLICT(message_num) DO UPDATE SET
+                          gmail_sha256=excluded.gmail_sha256,
+                          gmail_size_estimate=excluded.gmail_size_estimate,
+                          original_size=excluded.original_size,
+                          confidence=excluded.confidence, verified_at=excluded.verified_at""",
+                     (message_num, gmail_sha256, estimate, len(content)))
     else:
       # Synthetic chat replacements cannot inherit raw Gmail evidence.
       sqlcur.execute('DELETE FROM message_integrity WHERE message_num = ?', (message_num,))
@@ -2727,7 +2765,10 @@ def _run(parsed):
       sqlcur = sqlconn.cursor()
 
   if options.action in ['backup', 'backup-chat'] and not newDB:
-    ensure_integrity_table(sqlconn)
+    try:
+      ensure_integrity_table(sqlconn)
+    except sqlite3.Error as exc:
+      sys.exit(f'Cannot initialise backup integrity table: {exc}')
 
   # BACKUP #
   if options.action == 'backup':

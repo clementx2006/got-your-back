@@ -124,16 +124,18 @@ gyb --action verify-local --local-folder "/path/to/backup"
 
 This works offline without an email address or credentials. It checks every
 message listed in `msg-db.sqlite`, reports problems and prints counts by
-confidence. It updates scores and UTC check times in the database, leaving
-message files and Gmail references untouched. Exit status is 1 if any
-message fails or cannot be checked, and 0 after a clean scan.
+confidence. A completed scan saves scores and UTC check times together,
+leaving message files and Gmail references untouched. An interrupted scan
+rolls back its database changes, including creation of the integrity table.
+Exit status is 1 if any message fails or cannot be checked, and 0 after
+a clean scan.
 
 | Score | Evidence |
 | --- | --- |
 | 3 | SHA-256 matches the decoded raw Gmail download. This does not expire or depend on the message remaining in Gmail. |
 | 2 | Without a hash, file size is within 1% of a positive Gmail `sizeEstimate`, inclusive. |
 | 1 | A regular, nonempty file exists. An approximate size discrepancy alone is harmless. |
-| 0 | Unverified, including temporary I/O or permission errors. |
+| 0 | Unverified, including incomplete reads, access errors or unusable reference data. |
 | -1 | Missing, empty or non-regular file, exact original byte count mismatch, or SHA-256 mismatch. |
 
 New raw downloads capture the estimate in the same request and record the
@@ -145,7 +147,8 @@ Normal backup still recovers missing or empty files and skips nonempty files.
 Backup and verification add a separate `message_integrity` table to schema 6
 without rewriting existing message metadata. Older schema-6 clients can ignore
 the table but cannot maintain it, so their writes may leave missing or stale
-evidence. Run verification with a writable database while backup is idle.
+evidence. Verification holds a database write transaction for the scan.
+Run it with a writable database while backup is idle.
 
 ## Gmail quota and performance
 

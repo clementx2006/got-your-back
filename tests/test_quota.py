@@ -1,4 +1,5 @@
 import base64
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -631,13 +632,62 @@ class QuotaTests(unittest.TestCase):
             self.cli(folder, 'backup')
             self.assertEqual(service.get.call_count, 1)
             self.assertIn('sizeEstimate', service.get.call_args.kwargs['fields'].split(','))
-            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
-            try:
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
                 self.assertEqual(db.execute('SELECT message_num, gmail_sha256, gmail_size_estimate, '
                                             'original_size, confidence FROM message_integrity').fetchall(),
                                  [(1, hashlib.sha256(b'a').hexdigest(), 99, 1, 3)])
-            finally:
-                db.close()
+
+    def test_bad_optional_estimate_does_not_prevent_verified_download(self):
+        self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==', 'sizeEstimate': {}}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT gmail_size_estimate, original_size, confidence '
+                                            'FROM message_integrity').fetchall(), [(None, 1, 3)])
+
+    def test_backup_migrates_legacy_database_without_trusting_existing_bytes(self):
+        service = self.messages('old', 'new')
+        self.results = [{'new': {'id': 'new', 'internalDate': '1000', 'raw': 'Yg=='}}]
+        with tempfile.TemporaryDirectory() as folder, closing(
+                sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+            gyb.initializeDB(db, 'test@example.invalid')
+            db.execute('DROP TABLE message_integrity')
+            db.execute("INSERT INTO messages VALUES (17, 'old.eml', 123)")
+            db.execute("INSERT INTO uids VALUES (17, 'old')")
+            db.execute("INSERT INTO labels VALUES (17, 'INBOX')")
+            db.commit()
+            (Path(folder) / 'old.eml').write_bytes(b'a')
+            self.cli(folder, 'backup', '--fast-incremental')
+            self.assertEqual(service.get.call_count, 1)
+            self.assertEqual(service.get.call_args.kwargs['id'], 'new')
+            self.assertEqual(db.execute('SELECT message_num, confidence FROM message_integrity')
+                             .fetchall(), [(18, 3)])
+            self.cli(folder, 'verify-local')
+            self.assertEqual(db.execute('SELECT message_num, confidence, gmail_sha256 FROM '
+                                        'message_integrity ORDER BY message_num').fetchall(),
+                             [(17, 1, None), (18, 3, hashlib.sha256(b'b').hexdigest())])
+            self.assertEqual(db.execute('SELECT * FROM messages WHERE message_num=17').fetchone(),
+                             (17, 'old.eml', 123))
+            self.assertEqual(db.execute('SELECT * FROM labels').fetchall(), [(17, 'INBOX')])
+
+    def test_refresh_does_not_repair_or_promote_modified_file(self):
+        service = self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}},
+                        {'a': {'id': 'a', 'labelIds': []}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            path = next(Path(folder).rglob('*.eml'))
+            path.write_bytes(b'b')
+            with self.assertRaises(SystemExit) as result:
+                self.cli(folder, 'verify-local')
+            self.assertEqual(result.exception.code, 1)
+            self.cli(folder, 'backup')
+            self.assertEqual(service.get.call_args.kwargs['format'], 'minimal')
+            self.assertEqual(path.read_bytes(), b'b')
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT confidence, gmail_sha256 FROM message_integrity')
+                                 .fetchall(), [(-1, hashlib.sha256(b'a').hexdigest())])
 
     def test_failed_download_readback(self):
         self.messages('a')
@@ -669,6 +719,10 @@ class QuotaTests(unittest.TestCase):
                     self.assertEqual(db.execute('SELECT message_num FROM messages').fetchall(), [(1,)])
                     if action == 'backup-chat':
                         self.assertFalse(db.execute('SELECT * FROM message_integrity').fetchall())
+                        self.cli(folder, 'verify-local')
+                        self.assertEqual(db.execute('SELECT gmail_sha256, gmail_size_estimate, original_size, '
+                                                    'confidence FROM message_integrity').fetchall(),
+                                         [(None, None, None, 1)])
                     self.assertEqual(db.execute('SELECT * FROM uids').fetchall(), [(1, 'a')])
                 finally:
                     db.close()
@@ -679,7 +733,7 @@ class QuotaTests(unittest.TestCase):
     def test_failed_repair_is_not_mistaken_for_success(self):
         self.messages('a')
         a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}
-        self.results = [{'a': a}] * 3
+        self.results = [{'a': a}, {'a': dict(a, raw='YmI=', sizeEstimate=2)}, {'a': a}]
         with tempfile.TemporaryDirectory() as folder:
             self.cli(folder, 'backup')
             path = next(Path(folder).rglob('*.eml'))
@@ -689,6 +743,10 @@ class QuotaTests(unittest.TestCase):
                     self.cli(folder, 'backup')
             self.assertFalse(path.exists())
             self.assertFalse(list(path.parent.iterdir()))
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT gmail_sha256, original_size, gmail_size_estimate '
+                                            'FROM message_integrity').fetchall(),
+                                 [(hashlib.sha256(b'a').hexdigest(), 1, None)])
             self.cli(folder, 'backup')
             self.assertEqual(path.read_bytes(), b'a')
 

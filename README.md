@@ -8,13 +8,13 @@ originally written by [Jay Lee](mailto:jay0lee@gmail.com).
 The [Apache License 2.0](LICENSE) and upstream copyright notices remain in place.
 
 This fork builds on upstream **1.97**. The current fork release candidate is
-**1.97+cx.2**, with planned tag **v1.97+cx.2**. See the [changelog](CHANGELOG.md)
-for the quota and backup fixes, validation history and
+**1.97+cx.3**, with planned tag **v1.97+cx.3**. See the [changelog](CHANGELOG.md)
+for backup integrity changes, validation history and
 [restore limitations](CHANGELOG.md#restore-reconciliation).
 
 ## macOS Apple Silicon only
 
-**1.97+cx.2 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
+**1.97+cx.3 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
 outside this release. Use a native Terminal session on an Apple Silicon Mac.
 The installer needs Python 3.9 or later, `curl`, `tar` and `lipo` (Apple Command
 Line Tools). The installed app includes its own Python runtime.
@@ -28,14 +28,14 @@ Use this fork's installer with the fork's assets.
 
 Run these commands in zsh from the directory containing this fork's
 [`install-gyb.sh`](install-gyb.sh). After publication you can also download
-the script from the source tree at tag `v1.97+cx.2`.
+the script from the source tree at tag `v1.97+cx.3`.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.2
+zsh ./install-gyb.sh -v 1.97+cx.3
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
-The version should be `1.97+cx.2`. The installer verifies the archive against
+The version should be `1.97+cx.3`. The installer verifies the archive against
 its matching `.sha256` file before extracting it into a temporary directory.
 It checks for an ARM64 executable and runs `--short-version` in staging and
 again at the final path. A missing, malformed or incorrect checksum stops
@@ -57,7 +57,7 @@ Google setup or prompts for credentials.
 
 Stop running GYB jobs first. Use the same installation parent as before.
 For the default location, the following command installs the latest stable
-fork release. Add `-v 1.97+cx.2` to request this specific version.
+fork release. Add `-v 1.97+cx.3` to request this specific version.
 
 ```sh
 zsh ./install-gyb.sh -l
@@ -68,7 +68,7 @@ For a custom location, `-d` takes the **parent** of the `gyb/` folder. Quote
 paths containing spaces. This example upgrades `~/My Tools/gyb/gyb`.
 
 ```sh
-zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.2
+zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.3
 "$HOME/My Tools/gyb/gyb" --short-version
 ```
 
@@ -90,8 +90,8 @@ retrying.
 Download these two files from the same fork release into one folder, keeping
 their names unchanged.
 
-- `gyb-1.97+cx.2-macos-aarch64.tar.xz`
-- `gyb-1.97+cx.2-macos-aarch64.tar.xz.sha256`
+- `gyb-1.97+cx.3-macos-aarch64.tar.xz`
+- `gyb-1.97+cx.3-macos-aarch64.tar.xz.sha256`
 
 To install the downloaded archive offline, run this from the directory
 containing the installer. It uses the adjacent checksum file and the same
@@ -99,7 +99,7 @@ staging and rollback checks as an online install. You can also use this
 command with a locally built archive.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.2 --archive "$HOME/Downloads/gyb-1.97+cx.2-macos-aarch64.tar.xz"
+zsh ./install-gyb.sh -v 1.97+cx.3 --archive "$HOME/Downloads/gyb-1.97+cx.3-macos-aarch64.tar.xz"
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
@@ -107,7 +107,7 @@ For a manual **fresh install without the script**, run `shasum -a 256` on
 the archive and compare the full digest and filename to the single entry in
 the checksum file. Stop if either differs or the checksum file is absent
 or malformed. Extract the verified archive into an empty folder, run
-`./gyb/gyb --short-version` there and confirm `1.97+cx.2`. Move the entire
+`./gyb/gyb --short-version` there and confirm `1.97+cx.3`. Move the entire
 `gyb/` folder, including `lib/`, into an unused destination and verify the
 version again. Use the installer for upgrades to avoid overwriting user data.
 
@@ -115,6 +115,37 @@ For general usage, see the [upstream wiki](https://github.com/GAM-team/got-your-
 and [original discussion group](https://groups.google.com/group/got-your-back).
 Report fork-specific issues to [this repository](https://github.com/clementx2006/got-your-back/issues).
 Keep credentials and mailbox contents out of reports.
+
+## Verify a local backup
+
+```sh
+gyb --action verify-local --local-folder "/path/to/backup"
+```
+
+This works offline without an email address or credentials. It checks every
+message listed in `msg-db.sqlite`, reports problems and prints counts by
+confidence. It updates scores and UTC check times in the database, leaving
+message files and Gmail references untouched. Exit status is 1 if any
+message fails or cannot be checked, and 0 after a clean scan.
+
+| Score | Evidence |
+| --- | --- |
+| 3 | SHA-256 matches the decoded raw Gmail download. This does not expire or depend on the message remaining in Gmail. |
+| 2 | Without a hash, file size is within 1% of a positive Gmail `sizeEstimate`, inclusive. |
+| 1 | A regular, nonempty file exists. An approximate size discrepancy alone is harmless. |
+| 0 | Unverified, including temporary I/O or permission errors. |
+| -1 | Missing, empty or non-regular file, exact original byte count mismatch, or SHA-256 mismatch. |
+
+New raw downloads capture the estimate in the same request and record the
+decoded length and SHA-256 after checking the temporary file before publication.
+Synthetic chats and legacy files without Gmail evidence can reach only 1.
+Verification trusts the database and never creates a reference from local bytes.
+Normal backup still recovers missing or empty files and skips nonempty files.
+
+Backup and verification add a separate `message_integrity` table to schema 6
+without rewriting existing message metadata. Older schema-6 clients can ignore
+the table but cannot maintain it, so their writes may leave missing or stale
+evidence. Run verification with a writable database while backup is idle.
 
 ## Gmail quota and performance
 
@@ -167,7 +198,7 @@ Use `--memory-limit` when appropriate; size estimation requires
 additional Gmail requests.
 
 The default quota and backup batch size are unchanged from cx.1.
-No database migration is required.
+Quota settings require no database migration.
 
 ### Measured performance
 
@@ -289,7 +320,7 @@ test "$(lipo -archs "$app/gyb")" = arm64
 codesign --verify --strict "$app/gyb"
 "$app/gyb" --help >/dev/null
 version=$("$app/gyb" --short-version)
-test "$version" = "1.97+cx.2"
+test "$version" = "1.97+cx.3"
 test "$version" = "$(.venv/bin/python gyb.py --short-version)"
 ```
 

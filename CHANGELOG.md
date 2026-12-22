@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.97+cx.3 (unreleased)
+
+- Verify new raw Gmail downloads before atomic publication and record
+  SHA-256, exact length and Gmail size estimate without extra requests.
+- Add offline `verify-local` checks, failure details and confidence counts.
+- Add an optional schema-6 integrity table. Existing backups remain usable
+  without hashes. Restore and missing or empty file recovery are unchanged.
+
 ## 1.97+cx.2 (2026-12-13)
 
 Configurable Gmail quota and performance controls, building on cx.1.

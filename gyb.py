@@ -24,7 +24,7 @@ global __name__, __author__, __email__, __version__, __license__
 __program_name__ = 'Got Your Back: Gmail Backup'
 __author__ = 'Jay Lee'
 __email__ = 'jay0lee@gmail.com'
-__version__ = '1.97+cx.2'
+__version__ = '1.97+cx.3'
 __license__ = 'Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)'
 FORK_REPOSITORY = 'clementx2006/got-your-back'
 __website__ = f'https://github.com/{FORK_REPOSITORY}'
@@ -86,6 +86,8 @@ import tempfile
 import stat
 from http.client import IncompleteRead
 from collections import deque
+from contextlib import closing
+from pathlib import Path
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 
@@ -167,7 +169,7 @@ def SetupOptionParser(argv):
   parser.add_argument('--email',
     dest='email',
     help='Full email address of user or group to act against')
-  action_choices = ['backup','backup-chat', 'restore', 'restore-group', 'restore-mbox',
+  action_choices = ['backup','backup-chat', 'verify-local', 'restore', 'restore-group', 'restore-mbox',
     'count', 'purge', 'purge-labels', 'print-labels', 'estimate', 'quota', 'reindex', 'revoke',
     'split-mbox', 'create-project', 'delete-projects', 'check-service-account', 'create-label']
   parser.add_argument('--action',
@@ -315,6 +317,8 @@ where last restore left off.')
   parsed = parser.parse_args(argv)
   if not MIN_GMAIL_QUOTA <= parsed.quota_per_minute <= MAX_GMAIL_QUOTA:
     parser.error('--quota-per-minute must be between 60 and 6000')
+  if parsed.action == 'verify-local' and parsed.local_folder in ('', 'XXXuse-email-addressXXX'):
+    parser.error('verify-local requires --local-folder')
   return parsed
 
 # from:
@@ -2080,7 +2084,77 @@ def rewrite_line(mystring):
     print()
   print(mystring, end='\r')
 
+def ensure_integrity_table(conn):
+  conn.execute('''CREATE TABLE IF NOT EXISTS message_integrity (
+      message_num INTEGER PRIMARY KEY,
+      gmail_sha256 TEXT,
+      gmail_size_estimate INTEGER,
+      original_size INTEGER,
+      confidence INTEGER NOT NULL DEFAULT 0,
+      verified_at TIMESTAMP)''')
+
+
+def file_sha256(path):
+  digest = hashlib.sha256()
+  with open(path, 'rb') as source:
+    for block in iter(lambda: source.read(1024 * 1024), b''):
+      digest.update(block)
+  return digest.hexdigest()
+
+
+def check_local_message(path, reference, estimate, original_size):
+  try:
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+      return -1, 'not a regular file'
+    size = info.st_size
+    if not size:
+      return -1, 'empty file'
+    if original_size is not None and size != original_size:
+      return -1, f'exact size mismatch (expected {original_size}, found {size})'
+    if reference is not None:
+      if file_sha256(path) != reference:
+        return -1, 'SHA-256 mismatch'
+      return 3, None
+    if estimate is not None and estimate > 0 and abs(size - estimate) * 100 <= estimate:
+      return 2, None
+    return 1, None
+  except FileNotFoundError:
+    return -1, 'missing file'
+  except OSError as exc:
+    return 0, str(exc)
+
+
+def verify_local(folder):
+  db = Path(folder, 'msg-db.sqlite').absolute()
+  counts = dict.fromkeys(range(-1, 4), 0)
+  # mode=rw prevents creating a database when the folder is wrong.
+  with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True)) as conn, conn:
+    version = conn.execute("SELECT value FROM settings WHERE name='db_version'").fetchone()
+    if version != (__db_schema_version__,):
+      sys.exit('Unsupported backup database version')
+    ensure_integrity_table(conn)
+    rows = conn.execute('''SELECT message_num, message_filename, gmail_sha256,
+                           gmail_size_estimate, original_size FROM messages
+                           LEFT JOIN message_integrity USING (message_num)''')
+    for num, filename, reference, estimate, original_size in rows:
+      score, reason = check_local_message(db.parent / filename, reference, estimate, original_size)
+      counts[score] += 1
+      if reason:
+        print(f'Message {num} ({filename}), confidence {score}: {reason}')
+      conn.execute('''INSERT INTO message_integrity (message_num, confidence, verified_at)
+                      VALUES (?, ?, CURRENT_TIMESTAMP)
+                      ON CONFLICT(message_num) DO UPDATE SET
+                        confidence=excluded.confidence, verified_at=excluded.verified_at''',
+                   (num, score))
+  for score, count in counts.items():
+    print(f'Confidence {score}: {count}')
+  if counts[-1] or counts[0]:
+    sys.exit(1)
+
+
 def initializeDB(sqlconn, email):
+  ensure_integrity_table(sqlconn)
   sqlconn.execute('''CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT);''')
   sqlconn.execute('''INSERT INTO settings (name, value) VALUES (?, ?);''',
        ('email_address', email))
@@ -2256,10 +2330,11 @@ def backup_message(request_id, response, exception):
   if not raw_message:
     raise ValueError(f"Empty raw message {request_id}")
   full_message = base64.b64decode(raw_message, altchars=b'-_', validate=True)
-  save_message(response, labelIdsToLabels(labelIds), full_message)
+  save_message(response, labelIdsToLabels(labelIds), full_message,
+               gmail_sha256=hashlib.sha256(full_message).hexdigest())
 
 
-def save_message(response, labels, content):
+def save_message(response, labels, content, *, gmail_sha256=None):
   """Publish complete files only. The caller commits the per-message transaction."""
   uid = response['id']
   message_time = int(response['internalDate'])/1000
@@ -2301,6 +2376,16 @@ def save_message(response, labels, content):
         raise OSError("Incomplete message write")
       temp.flush()
       os.fsync(temp.fileno())
+    if gmail_sha256 is not None:
+      if os.path.getsize(temp.name) != len(content) or file_sha256(temp.name) != gmail_sha256:
+        raise OSError(f'Download verification failed for {uid}')
+      sqlcur.execute("""INSERT OR REPLACE INTO message_integrity
+                        (message_num, gmail_sha256, gmail_size_estimate, original_size,
+                         confidence, verified_at) VALUES (?, ?, ?, ?, 3, CURRENT_TIMESTAMP)""",
+                     (message_num, gmail_sha256, response.get('sizeEstimate'), len(content)))
+    else:
+      # Synthetic chat replacements cannot inherit raw Gmail evidence.
+      sqlcur.execute('DELETE FROM message_integrity WHERE message_num = ?', (message_num,))
     os.replace(temp.name, destination)
   except BaseException:
     try:
@@ -2539,6 +2624,11 @@ def _run(parsed):
   if options.shortversion:
     sys.stdout.write(__version__)
     sys.exit(0)
+  if options.action == 'verify-local':
+    try:
+      return verify_local(options.local_folder)
+    except sqlite3.Error as exc:
+      sys.exit(f'Cannot verify backup database: {exc}')
   doGYBCheckForUpdates(debug=options.debug)
   if options.version:
     print(getGYBVersion())
@@ -2636,6 +2726,9 @@ def _run(parsed):
       sqlconn = sqlite3.connect(':memory:')
       sqlcur = sqlconn.cursor()
 
+  if options.action in ['backup', 'backup-chat'] and not newDB:
+    ensure_integrity_table(sqlconn)
+
   # BACKUP #
   if options.action == 'backup':
     if options.batch_size == 0:
@@ -2682,7 +2775,7 @@ def _run(parsed):
           (backed_up_messages, backup_count))
       gbatch[a_message] = gmail.users().messages().get(userId='me',
         id=a_message, format='raw',
-        fields='id,labelIds,internalDate,raw')
+        fields='id,labelIds,internalDate,raw,sizeEstimate')
     if gbatch:
       backed_up_messages += executeReadBatch(gmail, gbatch, backup_message, sqlconn)
       rewrite_line("backed up %s of %s messages" %

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -622,6 +623,36 @@ class QuotaTests(unittest.TestCase):
         service.import_.assert_called_once()
         self.assertEqual([c for _, c in self.limiter.history], [25, 25])
 
+    def test_download_integrity(self):
+        service = self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==',
+                               'sizeEstimate': 99}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            self.assertEqual(service.get.call_count, 1)
+            self.assertIn('sizeEstimate', service.get.call_args.kwargs['fields'].split(','))
+            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+            try:
+                self.assertEqual(db.execute('SELECT message_num, gmail_sha256, gmail_size_estimate, '
+                                            'original_size, confidence FROM message_integrity').fetchall(),
+                                 [(1, hashlib.sha256(b'a').hexdigest(), 99, 1, 3)])
+            finally:
+                db.close()
+
+    def test_failed_download_readback(self):
+        self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}}]
+        with tempfile.TemporaryDirectory() as folder, patch.object(gyb, 'file_sha256', return_value='bad'):
+            with self.assertRaisesRegex(OSError, 'verification failed'):
+                self.cli(folder, 'backup')
+            self.assertFalse(list(Path(folder).rglob('*.eml')))
+            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+            try:
+                self.assertFalse(db.execute('SELECT * FROM message_integrity').fetchall())
+                self.assertFalse(db.execute('SELECT * FROM messages').fetchall())
+            finally:
+                db.close()
+
     def test_repair_missing_file_preserves_restore_identity(self):
         for action in ('backup', 'backup-chat'):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as folder:
@@ -636,6 +667,8 @@ class QuotaTests(unittest.TestCase):
                 db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
                 try:
                     self.assertEqual(db.execute('SELECT message_num FROM messages').fetchall(), [(1,)])
+                    if action == 'backup-chat':
+                        self.assertFalse(db.execute('SELECT * FROM message_integrity').fetchall())
                     self.assertEqual(db.execute('SELECT * FROM uids').fetchall(), [(1, 'a')])
                 finally:
                     db.close()

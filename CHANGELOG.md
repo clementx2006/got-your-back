@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.97+cx.4 (unreleased)
+
+- Add optional `--verify-online` and `--verify-limit` to backup. Check known
+  hashes locally and compare failures first using the label refresh request.
+- Stage mismatches without replacing nonempty files. Retain conflicting
+  Gmail references in an optional schema-6 `pending_repairs` table.
+- Add offline `integrity-report` and explicit `repair-local --repair-message ID`
+  with quarantine, atomic replacement and readback verification.
+
 ## 1.97+cx.3 (unreleased)
 
 - Verify new raw Gmail downloads before atomic publication and record

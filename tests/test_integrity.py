@@ -161,6 +161,19 @@ class IntegrityTests(unittest.TestCase):
                 self.assertIn(str(error), self.verify(0))
             self.verify(3)
 
+    def test_stat_errors_leave_message_unverified(self):
+        self.reference()
+        real_stat = gyb.os.stat
+        for error in (PermissionError('denied'), OSError('temporary')):
+            def failing_stat(path, *args, **kwargs):
+                if path == self.path:
+                    raise error
+                return real_stat(path, *args, **kwargs)
+
+            with patch.object(gyb.os, 'stat', side_effect=failing_stat):
+                self.assertIn(str(error), self.verify(0))
+            self.verify(3)
+
     def test_incomplete_read_is_not_a_confirmed_hash_mismatch(self):
         self.reference()
         with patch.object(gyb, 'open', return_value=io.BytesIO(b'ab'), create=True):

@@ -2276,6 +2276,14 @@ def labelsToLabelIds(labels):
         parent_label = parent_label[:parent_label.rfind('/')]
   return labelIds
 
+def gmail_size_estimate(response):
+  """Ignore malformed Gmail int32 estimates without blocking backup or refresh."""
+  estimate = response.get('sizeEstimate')
+  if type(estimate) is int and 0 <= estimate < 2**31:
+    return estimate
+  return None
+
+
 def refresh_message(request_id, response, exception):
   if exception is not None:
     raise exception
@@ -2290,6 +2298,14 @@ def refresh_message(request_id, response, exception):
   sqlcur.execute('DELETE FROM labels WHERE message_num = ?', (message_num,))
   sqlcur.executemany('INSERT INTO labels (message_num, label) VALUES (?, ?)',
                      ((message_num, label) for label in labels))
+  # Capture evidence only. A later offline scan checks it against the local file.
+  estimate = gmail_size_estimate(response)
+  if estimate and 'CHAT' not in label_ids and 'CHATS' not in label_ids:
+    sqlcur.execute('''INSERT INTO message_integrity (message_num, gmail_size_estimate)
+                      VALUES (?, ?)
+                      ON CONFLICT(message_num) DO UPDATE SET
+                        gmail_size_estimate=excluded.gmail_size_estimate
+                      WHERE message_integrity.gmail_sha256 IS NULL''', (message_num, estimate))
 
 
 def executeImportBatch(gmail, requests):
@@ -2408,10 +2424,6 @@ def save_message(response, labels, content, *, gmail_sha256=None):
     if gmail_sha256 is not None:
       if file_sha256(temp.name, len(content)) != gmail_sha256:
         raise OSError(f'Download verification failed for {uid}')
-      # An unusable optional Gmail int32 estimate must not block a verified download.
-      estimate = response.get('sizeEstimate')
-      if type(estimate) is not int or not 0 <= estimate < 2**31:
-        estimate = None
       sqlcur.execute("""INSERT INTO message_integrity
                         (message_num, gmail_sha256, gmail_size_estimate, original_size,
                          confidence, verified_at) VALUES (?, ?, ?, ?, 3, CURRENT_TIMESTAMP)
@@ -2420,7 +2432,7 @@ def save_message(response, labels, content, *, gmail_sha256=None):
                           gmail_size_estimate=excluded.gmail_size_estimate,
                           original_size=excluded.original_size,
                           confidence=excluded.confidence, verified_at=excluded.verified_at""",
-                     (message_num, gmail_sha256, estimate, len(content)))
+                     (message_num, gmail_sha256, gmail_size_estimate(response), len(content)))
     else:
       # Synthetic chat replacements cannot inherit raw Gmail evidence.
       sqlcur.execute('DELETE FROM message_integrity WHERE message_num = ?', (message_num,))
@@ -2832,7 +2844,7 @@ def _run(parsed):
     for a_message in messages_to_refresh:
       gbatch[a_message] = gmail.users().messages().get(userId='me',
         id=a_message, format='minimal',
-        fields='id,labelIds')
+        fields='id,labelIds,sizeEstimate')
       if len(gbatch) >= min(options.batch_size, READ_LIMIT):
         refreshed_messages += executeReadBatch(gmail, gbatch, refresh_message, sqlconn)
         gbatch = {}

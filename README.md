@@ -140,6 +140,11 @@ a clean scan.
 
 New raw downloads capture the estimate in the same request and record the
 decoded length and SHA-256 after checking the temporary file before publication.
+For older messages without a hash, normal backup saves positive Gmail size
+estimates during label refresh without extra requests. Missing or invalid
+estimates leave existing evidence unchanged. Run `verify-local` afterward to
+check for score 2. `--fast-incremental` skips label refresh.
+
 Synthetic chats and legacy files without Gmail evidence can reach only 1.
 Verification trusts the database and never creates a reference from local bytes.
 Normal backup still recovers missing or empty files and skips nonempty files.

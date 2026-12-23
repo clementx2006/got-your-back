@@ -5,6 +5,8 @@
 - Verify new raw Gmail downloads before atomic publication and record
   SHA-256, exact length and Gmail size estimate without extra requests.
 - Add offline `verify-local` checks, failure details and confidence counts.
+- Capture size estimates for unhashed mail during normal label refresh so
+  `verify-local` can award score 2 without extra Gmail requests.
 - Add an optional schema-6 integrity table. Existing backups remain usable
   without hashes. Restore and missing or empty file recovery are unchanged.
 

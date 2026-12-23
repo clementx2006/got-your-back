@@ -1,4 +1,6 @@
 import base64
+from contextlib import closing
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -622,6 +624,133 @@ class QuotaTests(unittest.TestCase):
         service.import_.assert_called_once()
         self.assertEqual([c for _, c in self.limiter.history], [25, 25])
 
+    def test_download_integrity(self):
+        service = self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==',
+                               'sizeEstimate': 99}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            self.assertEqual(service.get.call_count, 1)
+            self.assertIn('sizeEstimate', service.get.call_args.kwargs['fields'].split(','))
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT message_num, gmail_sha256, gmail_size_estimate, '
+                                            'original_size, confidence FROM message_integrity').fetchall(),
+                                 [(1, hashlib.sha256(b'a').hexdigest(), 99, 1, 3)])
+
+    def test_bad_optional_estimate_does_not_prevent_verified_download(self):
+        self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==', 'sizeEstimate': {}}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT gmail_size_estimate, original_size, confidence '
+                                            'FROM message_integrity').fetchall(), [(None, 1, 3)])
+
+    def test_backup_migrates_legacy_database_without_trusting_existing_bytes(self):
+        service = self.messages('old', 'new')
+        self.results = [{'new': {'id': 'new', 'internalDate': '1000', 'raw': 'Yg=='}}]
+        with tempfile.TemporaryDirectory() as folder, closing(
+                sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+            gyb.initializeDB(db, 'test@example.invalid')
+            db.execute('DROP TABLE message_integrity')
+            db.execute("INSERT INTO messages VALUES (17, 'old.eml', 123)")
+            db.execute("INSERT INTO uids VALUES (17, 'old')")
+            db.execute("INSERT INTO labels VALUES (17, 'INBOX')")
+            db.commit()
+            (Path(folder) / 'old.eml').write_bytes(b'a')
+            self.cli(folder, 'backup', '--fast-incremental')
+            self.assertEqual(service.get.call_count, 1)
+            self.assertEqual(service.get.call_args.kwargs['id'], 'new')
+            self.assertEqual(db.execute('SELECT message_num, confidence FROM message_integrity')
+                             .fetchall(), [(18, 3)])
+            self.cli(folder, 'verify-local')
+            self.assertEqual(db.execute('SELECT message_num, confidence, gmail_sha256 FROM '
+                                        'message_integrity ORDER BY message_num').fetchall(),
+                             [(17, 1, None), (18, 3, hashlib.sha256(b'b').hexdigest())])
+            self.assertEqual(db.execute('SELECT * FROM messages WHERE message_num=17').fetchone(),
+                             (17, 'old.eml', 123))
+            self.assertEqual(db.execute('SELECT * FROM labels').fetchall(), [(17, 'INBOX')])
+
+    def test_label_refresh_enables_offline_size_verification(self):
+        service = self.messages('legacy', 'checked')
+        self.results = [{'legacy': {'id': 'legacy', 'sizeEstimate': 100, 'labelIds': ['INBOX']},
+                         'checked': {'id': 'checked', 'sizeEstimate': 100}}]
+        with tempfile.TemporaryDirectory() as folder, closing(
+                sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db, \
+                patch.object(gyb, 'allLabelIds', {'INBOX': 'INBOX'}):
+            gyb.initializeDB(db, 'test@example.invalid')
+            for num, uid in [(17, 'legacy'), (42, 'checked')]:
+                db.execute('INSERT INTO messages VALUES (?, ?, 123)', (num, uid + '.eml'))
+                db.execute('INSERT INTO uids VALUES (?, ?)', (num, uid))
+                (Path(folder) / (uid + '.eml')).write_bytes(b'a' * 101)
+            db.execute("INSERT INTO message_integrity VALUES (42, NULL, 88, 101, 1, '2000-01-01')")
+            db.commit()
+            self.cli(folder, 'backup')
+            self.assertEqual(self.sent, [['legacy', 'checked']])
+            self.assertEqual(service.get.call_count, 2)
+            for call in service.get.call_args_list:
+                self.assertEqual(call.kwargs['format'], 'minimal')
+                self.assertEqual(set(call.kwargs['fields'].split(',')), {'id', 'labelIds', 'sizeEstimate'})
+            self.assertEqual(db.execute('SELECT * FROM labels').fetchall(), [(17, 'INBOX')])
+            self.assertEqual(db.execute('SELECT * FROM message_integrity ORDER BY message_num').fetchall(),
+                             [(17, None, 100, None, 0, None), (42, None, 100, 101, 1, '2000-01-01')])
+            self.cli(folder, 'verify-local')
+            self.assertEqual(db.execute('SELECT confidence, gmail_sha256 FROM message_integrity').fetchall(),
+                             [(2, None), (2, None)])
+
+    def test_unusable_refresh_estimates_preserve_evidence_and_refresh_labels(self):
+        self.messages('a')
+        responses = [{}] + [{'sizeEstimate': value} for value in (None, 0, -1, True, 1.5, '5', {}, 2**31)]
+        self.results = [{'a': dict(response, id='a')} for response in responses]
+        with tempfile.TemporaryDirectory() as folder, closing(
+                sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+            gyb.initializeDB(db, 'test@example.invalid')
+            db.execute("INSERT INTO messages VALUES (17, 'a.eml', 123)")
+            db.execute("INSERT INTO uids VALUES (17, 'a')")
+            db.execute('INSERT INTO message_integrity (message_num, gmail_size_estimate) VALUES (17, 3)')
+            (Path(folder) / 'a.eml').write_bytes(b'abc')
+            for response in responses:
+                with self.subTest(response=response):
+                    db.execute("INSERT INTO labels VALUES (17, 'INBOX')")
+                    db.commit()
+                    self.cli(folder, 'backup')
+                    self.assertFalse(db.execute('SELECT * FROM labels').fetchall())
+                    self.assertEqual(db.execute('SELECT gmail_size_estimate FROM message_integrity')
+                                     .fetchall(), [(3,)])
+
+    def test_refresh_does_not_repair_or_promote_modified_file(self):
+        service = self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==', 'sizeEstimate': 9}},
+                        {'a': {'id': 'a', 'labelIds': [], 'sizeEstimate': 1}}]
+        with tempfile.TemporaryDirectory() as folder:
+            self.cli(folder, 'backup')
+            path = next(Path(folder).rglob('*.eml'))
+            path.write_bytes(b'b')
+            with self.assertRaises(SystemExit) as result:
+                self.cli(folder, 'verify-local')
+            self.assertEqual(result.exception.code, 1)
+            self.cli(folder, 'backup')
+            self.assertEqual(service.get.call_args.kwargs['format'], 'minimal')
+            self.assertEqual(path.read_bytes(), b'b')
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT confidence, gmail_sha256, original_size, '
+                                            'gmail_size_estimate FROM message_integrity').fetchall(),
+                                 [(-1, hashlib.sha256(b'a').hexdigest(), 1, 9)])
+
+    def test_failed_download_readback(self):
+        self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}}]
+        with tempfile.TemporaryDirectory() as folder, patch.object(gyb, 'file_sha256', return_value='bad'):
+            with self.assertRaisesRegex(OSError, 'verification failed'):
+                self.cli(folder, 'backup')
+            self.assertFalse(list(Path(folder).rglob('*.eml')))
+            db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
+            try:
+                self.assertFalse(db.execute('SELECT * FROM message_integrity').fetchall())
+                self.assertFalse(db.execute('SELECT * FROM messages').fetchall())
+            finally:
+                db.close()
+
     def test_repair_missing_file_preserves_restore_identity(self):
         for action in ('backup', 'backup-chat'):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as folder:
@@ -636,6 +765,12 @@ class QuotaTests(unittest.TestCase):
                 db = sqlite3.connect(Path(folder) / 'msg-db.sqlite')
                 try:
                     self.assertEqual(db.execute('SELECT message_num FROM messages').fetchall(), [(1,)])
+                    if action == 'backup-chat':
+                        self.assertFalse(db.execute('SELECT * FROM message_integrity').fetchall())
+                        self.cli(folder, 'verify-local')
+                        self.assertEqual(db.execute('SELECT gmail_sha256, gmail_size_estimate, original_size, '
+                                                    'confidence FROM message_integrity').fetchall(),
+                                         [(None, None, None, 1)])
                     self.assertEqual(db.execute('SELECT * FROM uids').fetchall(), [(1, 'a')])
                 finally:
                     db.close()
@@ -646,7 +781,7 @@ class QuotaTests(unittest.TestCase):
     def test_failed_repair_is_not_mistaken_for_success(self):
         self.messages('a')
         a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}
-        self.results = [{'a': a}] * 3
+        self.results = [{'a': a}, {'a': dict(a, raw='YmI=', sizeEstimate=2)}, {'a': a}]
         with tempfile.TemporaryDirectory() as folder:
             self.cli(folder, 'backup')
             path = next(Path(folder).rglob('*.eml'))
@@ -656,19 +791,48 @@ class QuotaTests(unittest.TestCase):
                     self.cli(folder, 'backup')
             self.assertFalse(path.exists())
             self.assertFalse(list(path.parent.iterdir()))
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT gmail_sha256, original_size, gmail_size_estimate '
+                                            'FROM message_integrity').fetchall(),
+                                 [(hashlib.sha256(b'a').hexdigest(), 1, None)])
             self.cli(folder, 'backup')
             self.assertEqual(path.read_bytes(), b'a')
 
-    def test_empty_file_needs_repair(self):
+    def test_empty_file_recovery_records_changed_download(self):
         self.messages('a')
-        a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ=='}
-        self.results = [{'a': a}] * 2
+        a = {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==', 'sizeEstimate': 1}
+        self.results = [{'a': a}, {'a': dict(a, raw='YmI=', sizeEstimate=2)}]
         with tempfile.TemporaryDirectory() as folder:
             self.cli(folder, 'backup')
             path = next(Path(folder).rglob('*.eml'))
             path.write_bytes(b'')
             self.cli(folder, 'backup')
-            self.assertEqual(path.read_bytes(), b'a')
+            self.assertEqual(path.read_bytes(), b'bb')
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT message_num, gmail_sha256, gmail_size_estimate, '
+                                            'original_size, confidence FROM message_integrity').fetchall(),
+                                 [(1, hashlib.sha256(b'bb').hexdigest(), 2, 2, 3)])
+            self.cli(folder, 'verify-local')
+
+    def test_synthetic_chat_replacement_clears_previous_download_evidence(self):
+        self.messages('a')
+        self.results = [{'a': {'id': 'a', 'internalDate': '1000', 'raw': 'YQ==', 'sizeEstimate': 1}},
+                        {'a': {'id': 'a', 'internalDate': '1000', 'threadId': 't',
+                               'payload': {'body': {'data': 'SGk='}}}},
+                        {'a': {'id': 'a', 'labelIds': ['CHAT'], 'sizeEstimate': 99}}]
+        with tempfile.TemporaryDirectory() as folder, patch.object(gyb, 'allLabelIds', {'CHAT': 'CHAT'}):
+            self.cli(folder, 'backup')
+            with closing(sqlite3.connect(Path(folder) / 'msg-db.sqlite')) as db:
+                self.assertEqual(db.execute('SELECT confidence FROM message_integrity').fetchall(), [(3,)])
+                next(Path(folder).rglob('*.eml')).unlink()
+                self.cli(folder, 'backup-chat')
+                self.assertFalse(db.execute('SELECT * FROM message_integrity').fetchall())
+                self.cli(folder, 'backup', '--search', 'is:chat')
+                self.cli(folder, 'verify-local')
+                self.assertEqual(db.execute('SELECT * FROM labels').fetchall(), [(1, 'CHAT')])
+                self.assertEqual(db.execute('SELECT message_num, gmail_sha256, gmail_size_estimate, '
+                                            'original_size, confidence FROM message_integrity').fetchall(),
+                                 [(1, None, None, None, 1)])
 
     @requires_multipart
     def test_incomplete_multipart_keeps_import_success(self):

@@ -162,6 +162,10 @@ copy avoids another full download. Omit `--verify-limit` for all candidates
 or use `0` for local checks only. The limit never restricts new backups,
 missing or empty file recovery, or local hash checks.
 
+A backup with `--verify-online` can exit successfully (status 0) while
+reporting integrity failures. Review the warnings and run `integrity-report`
+to check recorded scores, pending repairs and conflicts.
+
 Each selected raw request also refreshes labels unless `--fast-incremental`
 is set. Comparisons use the usual quota, batching and retry controls.
 With `--memory-limit`, GYB uses recorded size estimates and requests

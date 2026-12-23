@@ -234,6 +234,35 @@ class OnlineTests(unittest.TestCase):
         self.assertEqual(self.staged().read_bytes(), b'new')
         self.assertEqual(pending.read_bytes(), b'bad')
 
+    def test_any_valid_staged_copy_prevents_repeated_downloads(self):
+        original, ordinary = self.stage()
+        saved = ordinary.rename(self.folder / 'saved.pending')
+        self.mail['a'] = b'alt'
+        args = ('--verify-online', '--fast-incremental')
+        self.backup(*args)
+        self.assertEqual(self.reads, [('a', 'raw')])
+        saved.rename(ordinary)
+        conflict_name, = self.db.execute('SELECT pending_filename FROM pending_repairs '
+                                         'WHERE gmail_sha256=?', (sha(b'alt'),)).fetchone()
+        conflict = self.folder / conflict_name
+        query = 'SELECT * FROM pending_repairs ORDER BY gmail_sha256'
+        history = self.db.execute(query).fetchall()
+        self.assertEqual(len(history), 2)
+
+        # Either record can hold the only available copy, regardless of SQLite row order.
+        for unavailable in (ordinary, conflict):
+            unavailable.rename(saved)
+            for _ in range(2):
+                self.backup(*args)
+                self.assertEqual(self.reads, [])
+            saved.rename(unavailable)
+        self.refuse()
+        self.assertEqual(self.db.execute(query).fetchall(), history)
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(ordinary.read_bytes(), b'new')
+        self.assertEqual(conflict.read_bytes(), b'alt')
+
     def test_prior_reference_conflict_is_retained_and_refused(self):
         path = self.message('a', reference=b'original', score=3)
         self.assertIn('conflict', self.backup('--verify-online'))

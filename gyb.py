@@ -2668,7 +2668,10 @@ def plan_online_backup(messages):
   folder = Path(options.local_folder).resolve()
   backups, existing = [], []
   failures, legacy = [], []
-  pending = {row['message_num']: row for row in pending_rows(sqlconn) if row['pending_filename']}
+  pending = {}
+  for row in pending_rows(sqlconn):
+    if row['pending_filename']:
+      pending.setdefault(row['message_num'], []).append(row)
   with sqlconn:
     for message in messages:
       uid = message['id']
@@ -2711,17 +2714,17 @@ def plan_online_backup(messages):
         if score != -1:
           continue
 
-      if num in pending:
+      for row in pending.get(num, ()):
         try:
-          checked_pending(folder, pending[num])
-          continue
+          checked_pending(folder, row)
         except (FileNotFoundError, ValueError):
-          pass  # Missing or damaged staged bytes need a fresh Gmail copy.
+          continue  # Another staged version may still be valid.
         except OSError as exc:
           print(f'Cannot check pending repair for {uid}: {exc}', file=sys.stderr)
-          continue
-      candidates = failures if score == -1 else legacy
-      candidates.append((uid, estimate))
+        break  # A valid copy or a temporary access error prevents another download.
+      else:
+        candidates = failures if score == -1 else legacy
+        candidates.append((uid, estimate))
   selected = dict(islice(chain(failures, legacy), options.verify_limit))
   refresh = [uid for uid in existing if uid not in selected]
   return backups, selected, refresh

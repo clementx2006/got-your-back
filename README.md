@@ -8,13 +8,13 @@ originally written by [Jay Lee](mailto:jay0lee@gmail.com).
 The [Apache License 2.0](LICENSE) and upstream copyright notices remain in place.
 
 This fork builds on upstream **1.97**. The current fork release candidate is
-**1.97+cx.3**, with planned tag **v1.97+cx.3**. See the [changelog](CHANGELOG.md)
+**1.97+cx.4**, with planned tag **v1.97+cx.4**. See the [changelog](CHANGELOG.md)
 for backup integrity changes, validation history and
 [restore limitations](CHANGELOG.md#restore-reconciliation).
 
 ## macOS Apple Silicon only
 
-**1.97+cx.3 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
+**1.97+cx.4 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
 outside this release. Use a native Terminal session on an Apple Silicon Mac.
 The installer needs Python 3.9 or later, `curl`, `tar` and `lipo` (Apple Command
 Line Tools). The installed app includes its own Python runtime.
@@ -28,14 +28,14 @@ Use this fork's installer with the fork's assets.
 
 Run these commands in zsh from the directory containing this fork's
 [`install-gyb.sh`](install-gyb.sh). After publication you can also download
-the script from the source tree at tag `v1.97+cx.3`.
+the script from the source tree at tag `v1.97+cx.4`.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.3
+zsh ./install-gyb.sh -v 1.97+cx.4
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
-The version should be `1.97+cx.3`. The installer verifies the archive against
+The version should be `1.97+cx.4`. The installer verifies the archive against
 its matching `.sha256` file before extracting it into a temporary directory.
 It checks for an ARM64 executable and runs `--short-version` in staging and
 again at the final path. A missing, malformed or incorrect checksum stops
@@ -57,7 +57,7 @@ Google setup or prompts for credentials.
 
 Stop running GYB jobs first. Use the same installation parent as before.
 For the default location, the following command installs the latest stable
-fork release. Add `-v 1.97+cx.3` to request this specific version.
+fork release. Add `-v 1.97+cx.4` to request this specific version.
 
 ```sh
 zsh ./install-gyb.sh -l
@@ -68,7 +68,7 @@ For a custom location, `-d` takes the **parent** of the `gyb/` folder. Quote
 paths containing spaces. This example upgrades `~/My Tools/gyb/gyb`.
 
 ```sh
-zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.3
+zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.4
 "$HOME/My Tools/gyb/gyb" --short-version
 ```
 
@@ -90,8 +90,8 @@ retrying.
 Download these two files from the same fork release into one folder, keeping
 their names unchanged.
 
-- `gyb-1.97+cx.3-macos-aarch64.tar.xz`
-- `gyb-1.97+cx.3-macos-aarch64.tar.xz.sha256`
+- `gyb-1.97+cx.4-macos-aarch64.tar.xz`
+- `gyb-1.97+cx.4-macos-aarch64.tar.xz.sha256`
 
 To install the downloaded archive offline, run this from the directory
 containing the installer. It uses the adjacent checksum file and the same
@@ -99,7 +99,7 @@ staging and rollback checks as an online install. You can also use this
 command with a locally built archive.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.3 --archive "$HOME/Downloads/gyb-1.97+cx.3-macos-aarch64.tar.xz"
+zsh ./install-gyb.sh -v 1.97+cx.4 --archive "$HOME/Downloads/gyb-1.97+cx.4-macos-aarch64.tar.xz"
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
@@ -107,7 +107,7 @@ For a manual **fresh install without the script**, run `shasum -a 256` on
 the archive and compare the full digest and filename to the single entry in
 the checksum file. Stop if either differs or the checksum file is absent
 or malformed. Extract the verified archive into an empty folder, run
-`./gyb/gyb --short-version` there and confirm `1.97+cx.3`. Move the entire
+`./gyb/gyb --short-version` there and confirm `1.97+cx.4`. Move the entire
 `gyb/` folder, including `lib/`, into an unused destination and verify the
 version again. Use the installer for upgrades to avoid overwriting user data.
 
@@ -149,11 +149,71 @@ Synthetic chats and legacy files without Gmail evidence can reach only 1.
 Verification trusts the database and never creates a reference from local bytes.
 Normal backup still recovers missing or empty files and skips nonempty files.
 
-Backup and verification add a separate `message_integrity` table to schema 6
-without rewriting existing message metadata. Older schema-6 clients can ignore
-the table but cannot maintain it, so their writes may leave missing or stale
-evidence. Verification holds a database write transaction for the scan.
-Run it with a writable database while backup is idle.
+## Compare existing mail with Gmail
+
+```sh
+gyb --email user@example.com --action backup --local-folder "/path/to/backup" --verify-online --verify-limit 100
+```
+
+Within the Gmail search results, GYB checks authoritative hashes locally.
+It selects confirmed failures first, then messages without a hash, keeping
+Gmail's newest-first order within each group. A local match or a valid staged
+copy avoids another full download. Omit `--verify-limit` for all candidates
+or use `0` for local checks only. The limit never restricts new backups,
+missing or empty file recovery, or local hash checks.
+
+A backup with `--verify-online` can exit successfully (status 0) while
+reporting integrity failures. Review the warnings and run `integrity-report`
+to check recorded scores, pending repairs and conflicts.
+
+Each selected raw request also refreshes labels unless `--fast-incremental`
+is set. Comparisons use the usual quota, batching and retry controls.
+With `--memory-limit`, GYB uses recorded size estimates and requests
+unknown-size comparisons individually. `--stats` counts online comparisons
+separately from backups.
+
+A match records the decoded Gmail SHA-256, exact length and score 3.
+On mismatch GYB leaves the nonempty original in place, stages the Gmail
+copy under `pending-repairs/` and records score -1. A separate local hash
+detects later edits. If Gmail disagrees with a prior authoritative hash,
+GYB retains the reference and both files for manual review. For missing
+or empty files, automatic recovery still installs the verified download.
+Any differing prior hash remains visible as a conflict.
+
+## Review and approve repairs offline
+
+```sh
+gyb --action integrity-report --local-folder "/path/to/backup"
+gyb --action repair-local --local-folder "/path/to/backup" --repair-message 18af01 --repair-message 18af02
+```
+
+The read-only report shows the last recorded scores, counts, percentages,
+paths and repair evidence. It does not scan files. Messages without evidence
+count as 0. Both actions work without credentials or network access.
+
+Use the Gmail IDs from the report. Each `--repair-message` explicitly
+approves one replacement. GYB refuses conflicts, unsafe paths, changed
+originals or references, and missing or altered staged files. It saves a
+unique copy in `quarantine/`, atomically replaces the original and verifies
+the installed file before recording score 3. Each repair commits separately.
+Any refusal or failure gives a nonzero exit status.
+
+If the original changed after staging, use `integrity-report` to locate both
+files. For an ordinary pending repair, save a copy of the changed original
+and move the staged file to a separate safe location outside the backup.
+Leave the original in place and rerun `backup --verify-online` with the
+message in scope. Review the new comparison before approving any repair.
+Keep both copies for manual review if Gmail is unavailable or GYB reports a conflict.
+
+Keep the backup idle during verification and repair. An interruption after
+replacement can leave a pending entry alongside the installed file. Keep
+the quarantine and staged copies. A subsequent `--verify-online` check can
+confirm the recovered file and clear that entry without deleting either copy.
+
+The schema stays at version 6. GYB uses `message_integrity` and adds
+`pending_repairs` only when needed. Older clients may ignore these tables
+and leave stale evidence or repair records if they write to the backup.
+Use cx.4 for writes while repairs are pending.
 
 ## Gmail quota and performance
 
@@ -270,7 +330,7 @@ Detailed restore completion statistics are not included in cx.2.
 
 - Append the [PEP 440 local version](https://packaging.python.org/en/latest/specifications/version-specifiers/#local-version-identifiers)
   `+cx.N` to the upstream base. Increment the revision within that base
-  (`1.97+cx.2`, `1.97+cx.3`, …). Restart at `+cx.1` on a new base, e.g. `1.98+cx.1`.
+  (`1.97+cx.3`, `1.97+cx.4`, …). Restart at `+cx.1` on a new base, e.g. `1.98+cx.1`.
   Prefix the application version with `v` for the GitHub tag only.
 - Weekly checks select the highest stable fork version among the first 100
   releases returned by the fork API. They ignore drafts, prereleases, plain
@@ -328,7 +388,7 @@ test "$(lipo -archs "$app/gyb")" = arm64
 codesign --verify --strict "$app/gyb"
 "$app/gyb" --help >/dev/null
 version=$("$app/gyb" --short-version)
-test "$version" = "1.97+cx.3"
+test "$version" = "1.97+cx.4"
 test "$version" = "$(.venv/bin/python gyb.py --short-version)"
 ```
 

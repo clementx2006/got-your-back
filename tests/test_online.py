@@ -1,0 +1,534 @@
+"""Synthetic backup, comparison and offline repair through the CLI."""
+import base64
+import hashlib
+import io
+from itertools import count
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import gyb
+from tests.test_quota import error, read
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class OnlineTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name).resolve()
+        self.db = sqlite3.connect(self.folder / 'msg-db.sqlite')
+        self.addCleanup(self.db.close)
+        gyb.initializeDB(self.db, 'test@example.invalid')
+        self.mail = {}
+        self.reads = []
+        self.stderr = io.StringIO()
+        for replacement in (
+            patch('sys.stderr', self.stderr),
+            patch('socket.socket', side_effect=AssertionError),
+            patch.object(gyb, 'gmail_limiter', gyb.GmailLimiter()),
+            patch.object(gyb.time, 'monotonic', side_effect=count(0, 60)),
+            patch.object(gyb.time, 'sleep'),
+            patch.object(gyb, 'BATCH_CLIENT_VERIFIED', False),
+            patch.object(gyb, 'allLabelIds', {'INBOX': 'INBOX', 'SENT': 'SENT'}),
+            patch.object(gyb, 'getValidOauth2TxtCredentials', side_effect=AssertionError),
+            patch.object(gyb, 'buildGAPIObject', side_effect=AssertionError),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def message(self, uid, local=b'old', remote=b'new', reference=None, score=0):
+        self.mail[uid] = remote
+        path = self.folder / (uid + '.eml')
+        if local is not None:
+            path.write_bytes(local)
+        num = self.db.execute('INSERT INTO messages VALUES (NULL, ?, 123)', (path.name,)).lastrowid
+        self.db.execute('INSERT INTO uids VALUES (?, ?)', (num, uid))
+        self.db.execute("INSERT INTO labels VALUES (?, 'INBOX')", (num,))
+        if reference is not None or score:
+            digest, size = (sha(reference), len(reference)) if reference else (None, None)
+            self.db.execute('INSERT INTO message_integrity VALUES (?, ?, 37, ?, ?, NULL)',
+                            (num, digest, size, score))
+        self.db.commit()
+        return path
+
+    def request(self, **args):
+        uid, fmt = args['id'], args['format']
+        self.reads.append((uid, fmt))
+        request = read(fmt)
+        data = self.mail[uid]
+        if isinstance(data, Exception):
+            request.execute = Mock(side_effect=data)
+        else:
+            reply = dict(id=uid, sizeEstimate=len(data) + 10, labelIds=['SENT'])
+            if fmt == 'raw':
+                reply.update(internalDate='1000', raw=base64.urlsafe_b64encode(data).decode())
+            request.execute = lambda: {k: reply[k] for k in args['fields'].split(',')}
+        return request
+
+    def backup(self, *args):
+        self.reads.clear()
+        gmail = Mock()
+        messages = gmail.users().messages()
+        messages.list.return_value = SimpleNamespace(
+            methodId='gmail.users.messages.list',
+            execute=lambda: {'messages': [{'id': key} for key in self.mail]})
+        messages.get.side_effect = self.request
+        with patch.object(gyb, 'doGYBCheckForUpdates'), \
+                patch.object(gyb, 'buildGAPIServiceObject', return_value=gmail), \
+                patch.object(gyb, 'sqlconn', None, create=True), \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            try:
+                gyb.main(['--service-account', '--email', 'test@example.invalid',
+                          '--local-folder', str(self.folder), *args])
+            finally:
+                if gyb.sqlconn:
+                    gyb.sqlconn.close()
+            return output.getvalue()
+
+    def offline(self, action, *args):
+        with patch.object(gyb, 'doGYBCheckForUpdates', side_effect=AssertionError), \
+                patch.object(gyb, 'buildGAPIServiceObject', side_effect=AssertionError), \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            gyb.main(['--action', action, '--local-folder', str(self.folder), *args])
+            return output.getvalue()
+
+    def evidence(self, uid='a'):
+        return self.db.execute('SELECT gmail_sha256, original_size, confidence FROM '
+                               'message_integrity JOIN uids USING (message_num) WHERE uid=?',
+                               (uid,)).fetchone()
+
+    def staged(self, uid='a'):
+        name, = self.db.execute('SELECT pending_filename FROM pending_repairs WHERE uid=?',
+                                (uid,)).fetchone()
+        return self.folder / name
+
+    def stage(self):
+        original = self.message('a')
+        self.backup('--verify-online')
+        return original, self.staged()
+
+    def refuse(self, uid='a'):
+        with self.assertRaises(SystemExit) as failure:
+            self.offline('repair-local', '--repair-message', uid)
+        self.assertEqual(failure.exception.code, 1)
+        self.assertTrue(self.db.execute('SELECT 1 FROM pending_repairs').fetchone())
+
+    def test_default_only_refreshes_existing_nonempty_mail(self):
+        path = self.message('a', reference=b'new', score=3)
+        self.message('legacy')
+        self.backup()
+        self.assertEqual(self.reads, [('a', 'minimal'), ('legacy', 'minimal')])
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, 3))
+        self.assertEqual(self.evidence('legacy'), (None, None, 0))
+        self.assertEqual(path.read_bytes(), b'old')
+        self.backup('--fast-incremental')
+        self.assertEqual(self.reads, [])
+
+    def test_failure_priority_order_limit_and_raw_label_substitution(self):
+        self.message('first', local=b'new')
+        self.message('known', score=-1)
+        self.message('second')
+        self.message('discovered', reference=b'new', score=3)
+        self.message('valid', local=b'new', reference=b'new', score=-1)
+        self.backup('--verify-online', '--verify-limit', '3', '--stats')
+        self.assertEqual(self.reads, [('known', 'raw'), ('discovered', 'raw'), ('first', 'raw'),
+                                      ('second', 'minimal'), ('valid', 'minimal')])
+        self.assertEqual(self.evidence('first'), (sha(b'new'), 3, 3))
+        self.assertEqual(self.evidence('valid'), (sha(b'new'), 3, 3))
+        self.assertEqual(self.evidence('second'), (None, None, 0))
+        self.assertEqual(self.db.execute('SELECT label FROM labels').fetchall(), [('SENT',)] * 5)
+        for key, value in [('Labels refreshed', 5), ('Online comparisons', 3),
+                           ('Messages backed up', 0), ('Accounted quota units', 225)]:
+            self.assertRegex(self.stderr.getvalue(), rf'{key}:\s+{value}\b')
+
+    def test_saved_chat_labels_do_not_consume_verification_limit(self):
+        for uid, label, score in [('a', 'CHAT', 0), ('b', 'CHATS', -1)]:
+            self.message(uid, score=score)
+            self.db.execute('INSERT INTO labels SELECT message_num, ? FROM uids WHERE uid=?',
+                            (label, uid))
+        self.message('first', local=b'new')
+        self.message('second', local=b'new')
+        args = ('--verify-online', '--verify-limit', '1')
+        self.backup(*args, '--fast-incremental')
+        self.assertEqual(self.reads, [('first', 'raw')])
+        self.backup(*args)
+        self.assertEqual(self.reads, [('second', 'raw'), ('a', 'minimal'),
+                                      ('b', 'minimal'), ('first', 'minimal')])
+        for uid in ('first', 'second'):
+            self.assertEqual(self.evidence(uid), (sha(b'new'), 3, 3))
+
+    def test_limit_does_not_hide_local_hash_and_exact_size_failures(self):
+        self.message('hash', reference=b'new', score=3)
+        self.message('size')
+        self.db.execute('INSERT INTO message_integrity (message_num, original_size) '
+                        "SELECT message_num, 4 FROM uids WHERE uid='size'")
+        self.db.commit()
+        self.backup('--verify-online', '--verify-limit', '0', '--fast-incremental')
+        self.assertEqual(self.reads, [])
+        self.assertEqual(self.evidence('hash'), (sha(b'new'), 3, -1))
+        self.assertEqual(self.evidence('size'), (None, 4, -1))
+        for uid, reason in [('hash', 'SHA-256 mismatch'), ('size', 'exact size mismatch')]:
+            self.assertIn(f'Integrity failure for Gmail ID {uid} ({uid}.eml): {reason}',
+                          self.stderr.getvalue())
+
+    def test_zero_limit_still_checks_hashes_and_recovers_files(self):
+        self.message('legacy')
+        self.message('failure', reference=b'new', score=3)
+        self.message('ok', local=b'new', reference=b'new')
+        self.message('missing', local=None)
+        self.message('empty', local=b'')
+        self.mail['fresh'] = b'new'
+        self.backup('--verify-online', '--verify-limit', '0', '--fast-incremental')
+        self.assertEqual(self.reads, [('missing', 'raw'), ('empty', 'raw'), ('fresh', 'raw')])
+        self.assertEqual(self.evidence('failure'), (sha(b'new'), 3, -1))
+        self.assertIsNone(self.evidence('legacy'))
+        for uid in ('ok', 'missing', 'empty', 'fresh'):
+            self.assertEqual(self.evidence(uid), (sha(b'new'), 3, 3))
+
+    def test_legacy_migration_fast_incremental_and_memory_limit(self):
+        self.db.execute('DROP TABLE message_integrity')
+        data = b'\xfb\xff\0\r\n'
+        for uid in ('a', 'b'):
+            self.message(uid, local=data, remote=data)
+        batches = []
+
+        def send(gmail, requests):
+            batches.append(list(requests))
+            return {key: (req.execute(), None) for key, req in requests.items()}
+
+        with patch.object(gyb, 'BATCH_CLIENT_VERIFIED', True), \
+                patch.object(gyb, 'sendGmailBatch', send):
+            self.backup('--verify-online', '--memory-limit', '1', '--fast-incremental')
+        self.assertEqual(batches, [['a'], ['b']])
+        self.assertEqual(self.reads, [('a', 'raw'), ('b', 'raw')])
+        self.assertEqual(self.db.execute('SELECT label FROM labels').fetchall(), [('INBOX',)] * 2)
+        self.assertEqual(self.evidence(), (sha(data), len(data), 3))
+        self.assertEqual(self.db.execute('SELECT gmail_size_estimate FROM message_integrity')
+                         .fetchall(), [(len(data) + 10,)] * 2)
+        self.backup('--verify-online', '--fast-incremental')
+        self.assertEqual(self.reads, [])
+
+    def test_staged_bytes_and_reference_are_distinct_from_local_snapshot(self):
+        original, pending = self.stage()
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(pending.parent, self.folder / 'pending-repairs')
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+        self.assertEqual(self.db.execute('SELECT local_sha256, gmail_sha256, gmail_size FROM '
+                                         'pending_repairs').fetchone(), (sha(b'old'), sha(b'new'), 3))
+        self.message('other', local=b'new')
+        self.backup('--verify-online', '--verify-limit', '1')
+        self.assertEqual(self.reads, [('other', 'raw'), ('a', 'minimal')])
+        self.assertEqual(self.staged(), pending)
+        pending.write_bytes(b'bad')
+        self.backup('--verify-online', '--fast-incremental')
+        self.assertEqual(self.reads, [('a', 'raw')])
+        self.assertEqual(self.staged().read_bytes(), b'new')
+        self.assertEqual(pending.read_bytes(), b'bad')
+
+    def test_any_valid_staged_copy_prevents_repeated_downloads(self):
+        original, ordinary = self.stage()
+        saved = ordinary.rename(self.folder / 'saved.pending')
+        self.mail['a'] = b'alt'
+        args = ('--verify-online', '--fast-incremental')
+        self.backup(*args)
+        self.assertEqual(self.reads, [('a', 'raw')])
+        saved.rename(ordinary)
+        conflict_name, = self.db.execute('SELECT pending_filename FROM pending_repairs '
+                                         'WHERE gmail_sha256=?', (sha(b'alt'),)).fetchone()
+        conflict = self.folder / conflict_name
+        query = 'SELECT * FROM pending_repairs ORDER BY gmail_sha256'
+        history = self.db.execute(query).fetchall()
+        self.assertEqual(len(history), 2)
+
+        # Either record can hold the only available copy, regardless of SQLite row order.
+        for unavailable in (ordinary, conflict):
+            unavailable.rename(saved)
+            for _ in range(2):
+                self.backup(*args)
+                self.assertEqual(self.reads, [])
+            saved.rename(unavailable)
+        self.refuse()
+        self.assertEqual(self.db.execute(query).fetchall(), history)
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(ordinary.read_bytes(), b'new')
+        self.assertEqual(conflict.read_bytes(), b'alt')
+
+    def test_prior_reference_conflict_is_retained_and_refused(self):
+        path = self.message('a', reference=b'original', score=3)
+        self.assertIn('conflict', self.backup('--verify-online'))
+        self.assertEqual(self.evidence(), (sha(b'original'), 8, -1))
+        report = self.offline('integrity-report')
+        for field in ('Conflicts: 1', 'Pending repairs: 0', sha(b'original'), sha(b'new'),
+                      sha(b'old'), 'Gmail ID a', self.staged().name, path.name):
+            self.assertIn(field, report)
+        self.backup('--verify-online', '--fast-incremental')
+        self.assertEqual(self.reads, [])
+        self.refuse()
+        self.assertEqual(path.read_bytes(), b'old')
+        self.assertEqual(self.staged().read_bytes(), b'new')
+
+    def test_same_length_gmail_conflict_preserves_historical_evidence(self):
+        path = self.message('a', local=b'bad', remote=b'new', reference=b'old', score=3)
+        self.backup('--verify-online')
+        self.refuse()
+        self.assertIn('Unresolved reference conflict', self.stderr.getvalue())
+        self.assertEqual(self.evidence(), (sha(b'old'), 3, -1))
+        self.assertEqual(self.db.execute('SELECT gmail_size_estimate FROM message_integrity')
+                         .fetchone(), (37,))
+        self.assertEqual(self.db.execute('SELECT reference_sha256, reference_size, '
+                                         'gmail_sha256, gmail_size FROM pending_repairs').fetchone(),
+                         (sha(b'old'), 3, sha(b'new'), 3))
+        self.assertEqual(path.read_bytes(), b'bad')
+        self.assertEqual(self.staged().read_bytes(), b'new')
+
+    def test_changed_automatic_recovery_keeps_historical_reference(self):
+        self.message('a', local=b'', reference=b'original', score=3)
+        self.backup()
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, 3))
+        report = self.offline('integrity-report')
+        self.assertIn('Conflicts: 1', report)
+        self.assertIn(sha(b'original'), report)
+        self.refuse()
+
+    def test_missing_original_recovery_retires_matching_repair(self):
+        original, pending = self.stage()
+        original.unlink()
+        self.backup('--verify-online', '--verify-limit', '0')
+        self.assertEqual(self.reads, [('a', 'raw')])
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, 3))
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertIn('Pending repairs: 0', self.offline('integrity-report'))
+
+    def test_unavailable_message_keeps_reference_and_labels(self):
+        path = self.message('a', reference=b'new', score=3, remote=error(404))
+        with self.assertRaises(SystemExit):
+            self.backup('--verify-online')
+        self.assertEqual(path.read_bytes(), b'old')
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+        self.assertEqual(self.db.execute('SELECT label FROM labels').fetchall(), [('INBOX',)])
+        self.assertFalse((self.folder / 'pending-repairs').exists())
+
+    def test_local_read_error_does_not_authorise_replacement(self):
+        path = self.message('a', reference=b'new', score=3)
+        with patch.object(gyb, 'file_sha256', side_effect=PermissionError('temporary')):
+            self.backup('--verify-online')
+        self.assertEqual(self.reads, [('a', 'minimal')])
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, 0))
+        self.assertEqual(path.read_bytes(), b'old')
+
+    def test_failed_comparison_preserves_download_evidence_without_trusting_file(self):
+        path = self.message('a')
+        with patch.object(gyb, 'file_sha256', side_effect=PermissionError('temporary')):
+            self.backup('--verify-online')
+        self.assertEqual(self.reads, [('a', 'raw')])
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, 0))
+        self.assertFalse((self.folder / 'pending-repairs').exists())
+        self.assertEqual(path.read_bytes(), b'old')
+
+    def test_transient_error_retries_only_the_failed_comparison(self):
+        self.message('a')
+        self.message('b')
+        batches = []
+
+        def send(gmail, requests):
+            batches.append(list(requests))
+            return {key: (None, error(503)) if key == 'a' and len(batches) == 1
+                    else (req.execute(), None) for key, req in requests.items()}
+
+        with patch.object(gyb, 'BATCH_CLIENT_VERIFIED', True), \
+                patch.object(gyb, 'sendGmailBatch', send):
+            self.backup('--verify-online', '--verify-limit', '2')
+        self.assertEqual(batches, [['a', 'b'], ['a']])
+        self.assertEqual(self.reads, [('a', 'raw'), ('b', 'raw')])
+        self.assertIn('Pending repairs: 2', self.offline('integrity-report'))
+
+    def test_explicit_selection_required(self):
+        original, pending = self.stage()
+        with self.assertRaises(SystemExit):
+            self.offline('repair-local')
+        self.refuse('unknown')
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertFalse((self.folder / 'quarantine').exists())
+        for args in (['--verify-limit', '1'], ['--verify-online', '--verify-limit', '-1'],
+                     ['--repair-message', 'a'], ['--action', 'integrity-report']):
+            with self.assertRaises(SystemExit):
+                gyb.SetupOptionParser(args)
+
+    def test_missing_truncated_tampered_and_nonregular_pending(self):
+        original, pending = self.stage()
+        pending.unlink()
+        self.refuse()
+        pending.write_bytes(b'n')
+        self.refuse()
+        pending.write_bytes(b'bad')
+        self.refuse()
+        pending.unlink()
+        pending.mkdir()
+        self.refuse()
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+
+    def test_changed_original_or_evidence_is_refused(self):
+        original, pending = self.stage()
+        original.write_bytes(b'abc')
+        self.refuse()
+        self.backup('--verify-online', '--fast-incremental')
+        self.assertEqual(self.reads, [])
+        self.refuse()
+        original.write_bytes(b'old')
+        (self.folder / 'other.eml').write_bytes(b'old')
+        for query in ("UPDATE message_integrity SET gmail_sha256='different'",
+                      "UPDATE message_integrity SET original_size=7",
+                      "UPDATE message_integrity SET gmail_size_estimate=42",
+                      "UPDATE messages SET message_filename='other.eml'"):
+            self.db.execute('UPDATE message_integrity SET gmail_sha256=?, original_size=3, '
+                            'gmail_size_estimate=13',
+                            (sha(b'new'),))
+            self.db.execute(query)
+            self.db.commit()
+            self.refuse()
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertEqual(original.read_bytes(), b'old')
+
+    def test_unsafe_paths_and_symlinks_are_refused(self):
+        original, pending = self.stage()
+        real = original.rename(self.folder / 'copy.eml')
+        original.symlink_to(real)
+        self.refuse()
+        original.unlink()
+        real.rename(original)
+        staged_copy = pending.rename(self.folder / 'outside.pending')
+        pending.symlink_to(staged_copy)
+        self.refuse()
+        pending.unlink()
+        staged_copy.rename(pending)
+        (self.folder / 'quarantine').symlink_to(self.folder, target_is_directory=True)
+        self.refuse()
+        (self.folder / 'quarantine').unlink()
+        for unsafe in ('../a.eml', str(original), 'quarantine/a.eml'):
+            self.db.execute('UPDATE messages SET message_filename=?', (unsafe,))
+            self.db.execute('UPDATE pending_repairs SET message_filename=?', (unsafe,))
+            self.db.commit()
+            self.refuse()
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(pending.read_bytes(), b'new')
+
+    def test_explicit_multi_repair_preserves_earlier_quarantine_and_metadata(self):
+        paths = [self.message(uid) for uid in ('a', 'b', 'c')]
+        self.backup('--verify-online')
+        snapshot = {name: self.db.execute(f'SELECT * FROM {name}').fetchall()
+                    for name in ('messages', 'uids', 'labels')}
+        pending = self.staged()
+        quarantine = self.folder / 'quarantine'
+        quarantine.mkdir()
+        earlier = quarantine / '1-previous'
+        earlier.write_bytes(b'earlier')
+        self.offline('repair-local', '--repair-message', 'a', '--repair-message', 'c')
+        self.assertEqual([path.read_bytes() for path in paths], [b'new', b'old', b'new'])
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.staged('b').read_bytes(), b'new')
+        self.assertEqual(earlier.read_bytes(), b'earlier')
+        self.assertCountEqual([path.read_bytes() for path in quarantine.iterdir()],
+                              [b'earlier', b'old', b'old'])
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, 3))
+        self.assertEqual(self.evidence('b'), (sha(b'new'), 3, -1))
+        self.assertIn('Pending repairs: 1', self.offline('integrity-report'))
+        for name, rows in snapshot.items():
+            self.assertEqual(self.db.execute(f'SELECT * FROM {name}').fetchall(), rows)
+
+    def test_failed_replace_and_retry_preserve_both_quarantines(self):
+        original, pending = self.stage()
+        with patch.object(gyb.os, 'replace', side_effect=OSError('disk full')):
+            self.refuse()
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertFalse(list(self.folder.glob('.gyb-*')))
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+        self.offline('repair-local', '--repair-message', 'a')
+        self.assertEqual([p.read_bytes() for p in (self.folder / 'quarantine').iterdir()],
+                         [b'old', b'old'])
+
+    def test_change_during_quarantine_aborts_install(self):
+        original, pending = self.stage()
+
+        def edit(directory):
+            if directory == self.folder / 'quarantine':
+                original.write_bytes(b'edited during repair')
+
+        with patch.object(gyb, 'sync_directory', edit):
+            self.refuse()
+        self.assertEqual(original.read_bytes(), b'edited during repair')
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+
+    def test_interruption_after_replace_preserves_quarantine_and_pending(self):
+        original, pending = self.stage()
+        replace = os.replace
+
+        def interrupt(source, destination):
+            replace(source, destination)
+            raise KeyboardInterrupt
+
+        with patch.object(gyb.os, 'replace', interrupt), self.assertRaises(KeyboardInterrupt):
+            self.offline('repair-local', '--repair-message', 'a')
+        self.assertEqual(original.read_bytes(), b'new')
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertEqual(self.staged(), pending)
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+        self.assertEqual(next((self.folder / 'quarantine').iterdir()).read_bytes(), b'old')
+        self.backup('--verify-online', '--fast-incremental')
+        self.assertEqual(self.reads, [])
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, 3))
+        self.assertIn('Pending repairs: 0', self.offline('integrity-report'))
+        self.assertEqual(pending.read_bytes(), b'new')
+
+    def test_failed_installed_readback_never_promotes_score(self):
+        original, pending = self.stage()
+        real_hash = gyb.file_sha256
+
+        def fail_readback(path, size):
+            if path == original and original.read_bytes() == b'new':
+                return 'bad'
+            return real_hash(path, size)
+
+        with patch.object(gyb, 'file_sha256', fail_readback):
+            self.refuse()
+        self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertEqual(next((self.folder / 'quarantine').iterdir()).read_bytes(), b'old')
+
+    def test_report_reads_only_database_including_unverified_messages(self):
+        self.message('missing', local=None)
+        for score in (-1, 1, 2, 3):
+            self.message(str(score), score=score)
+        with patch.object(gyb, 'check_local_message', side_effect=AssertionError), \
+                patch.object(gyb, 'backup_file', side_effect=AssertionError), \
+                patch.object(gyb, 'file_sha256', side_effect=AssertionError):
+            report = self.offline('integrity-report')
+        self.assertIn('Last recorded verification', report)
+        self.assertIn('Total messages: 5', report)
+        for score in range(-1, 4):
+            self.assertIn(f'Confidence {score}: 1 (20.00%)', report)
+        self.db.execute('DROP TABLE message_integrity')
+        self.assertIn('Confidence 0: 5 (100.00%)', self.offline('integrity-report'))
+        self.assertFalse(self.db.execute('PRAGMA table_info(message_integrity)').fetchall())
+
+    def test_empty_report_and_missing_database(self):
+        self.assertIn('Confidence 0: 0 (0.00%)', self.offline('integrity-report'))
+        self.folder = self.folder / 'empty'
+        self.folder.mkdir()
+        for args in [('integrity-report',), ('repair-local', '--repair-message', 'a')]:
+            with self.assertRaises(SystemExit):
+                self.offline(*args)
+        self.assertFalse((self.folder / 'msg-db.sqlite').exists())

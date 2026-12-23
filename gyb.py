@@ -24,7 +24,7 @@ global __name__, __author__, __email__, __version__, __license__
 __program_name__ = 'Got Your Back: Gmail Backup'
 __author__ = 'Jay Lee'
 __email__ = 'jay0lee@gmail.com'
-__version__ = '1.97+cx.3'
+__version__ = '1.97+cx.4'
 __license__ = 'Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)'
 FORK_REPOSITORY = 'clementx2006/got-your-back'
 __website__ = f'https://github.com/{FORK_REPOSITORY}'
@@ -84,6 +84,7 @@ import webbrowser
 import threading
 import tempfile
 import stat
+import shutil
 from http.client import IncompleteRead
 from collections import deque
 from contextlib import closing
@@ -169,7 +170,8 @@ def SetupOptionParser(argv):
   parser.add_argument('--email',
     dest='email',
     help='Full email address of user or group to act against')
-  action_choices = ['backup','backup-chat', 'verify-local', 'restore', 'restore-group', 'restore-mbox',
+  action_choices = ['backup','backup-chat', 'verify-local', 'repair-local', 'integrity-report',
+    'restore', 'restore-group', 'restore-mbox',
     'count', 'purge', 'purge-labels', 'print-labels', 'estimate', 'quota', 'reindex', 'revoke',
     'split-mbox', 'create-project', 'delete-projects', 'check-service-account', 'create-label']
   parser.add_argument('--action',
@@ -184,7 +186,7 @@ def SetupOptionParser(argv):
 scope operation against')
   parser.add_argument('--local-folder',
     dest='local_folder',
-    help='Required for verify-local. Optional on backup, restore and estimate. \
+    help='Required for verify-local, repair-local and integrity-report. Optional on backup, restore and estimate. \
 Default is GYB-GMail-Backup-<email>',
     default='XXXuse-email-addressXXX')
   parser.add_argument('--label-restored',
@@ -252,6 +254,12 @@ where last restore left off.')
     action='store_false',
     default=True,
     help='Optional: On backup, skips refreshing labels for existing message')
+  parser.add_argument('--verify-online', action='store_true',
+    help='On backup, check existing hashes locally and compare eligible messages with Gmail.')
+  parser.add_argument('--verify-limit', type=int, metavar='N',
+    help='Limit existing messages selected for raw Gmail comparisons with --verify-online.')
+  parser.add_argument('--repair-message', action='append', metavar='ID',
+    help='Approve one pending repair by Gmail message ID. Repeat to select more.')
   parser.add_argument('--debug',
     action='store_true',
     dest='debug',
@@ -317,8 +325,17 @@ where last restore left off.')
   parsed = parser.parse_args(argv)
   if not MIN_GMAIL_QUOTA <= parsed.quota_per_minute <= MAX_GMAIL_QUOTA:
     parser.error('--quota-per-minute must be between 60 and 6000')
-  if parsed.action == 'verify-local' and parsed.local_folder in ('', 'XXXuse-email-addressXXX'):
-    parser.error('verify-local requires --local-folder')
+  if parsed.action in ('verify-local', 'repair-local', 'integrity-report') and \
+      parsed.local_folder in ('', 'XXXuse-email-addressXXX'):
+    parser.error(f'{parsed.action} requires --local-folder')
+  if parsed.verify_online and parsed.action != 'backup':
+    parser.error('--verify-online requires backup')
+  if parsed.verify_limit is not None and (not parsed.verify_online or parsed.verify_limit < 0):
+    parser.error('--verify-limit requires --verify-online and a nonnegative integer')
+  if parsed.action == 'repair-local' and not parsed.repair_message:
+    parser.error('repair-local requires at least one --repair-message ID')
+  if parsed.repair_message and parsed.action != 'repair-local':
+    parser.error('--repair-message requires repair-local')
   return parsed
 
 # from:
@@ -355,6 +372,7 @@ class PerformanceStats:
     self.rate_limit_results = 0
     self.backed_up = 0
     self.refreshed = 0
+    self.compared = 0 if parsed.verify_online else None
 
   def report(self, status):
     elapsed = max(0, time.monotonic() - self.started)
@@ -379,6 +397,8 @@ class PerformanceStats:
       ('Backup rate/min', f'{rate:.2f}'),
       ('Backup rate/hour', f'{rate * 60:.2f}'),
     ]
+    if self.compared is not None:
+      rows.append(('Online comparisons', self.compared))
     lines = ['\nGYB Performance Summary', '-' * 44]
     lines.extend(f'{name + ":":<28}{value}'
                  for name, value in rows)
@@ -1208,6 +1228,10 @@ def executeReadBatch(gmail, requests, callback, connection=None):
             stats.backed_up += 1
           elif callback is refresh_message:
             stats.refreshed += 1
+          elif callback is verify_message:
+            stats.compared += 1
+            if options.refresh:
+              stats.refreshed += 1
     except (ValueError, KeyError, TypeError, OverflowError) as exc:
       # Keep valid siblings, even when an earlier item was malformed.
       if payload_error is None:
@@ -2148,6 +2172,20 @@ def check_local_message(folder, filename, reference=None, estimate=None, origina
     return 0, str(exc)
 
 
+def record_confidence(conn, num, score):
+  conn.execute('''INSERT INTO message_integrity (message_num, confidence, verified_at)
+                  VALUES (?, ?, CURRENT_TIMESTAMP)
+                  ON CONFLICT(message_num) DO UPDATE SET
+                    confidence=excluded.confidence, verified_at=excluded.verified_at''',
+               (num, score))
+
+
+def check_integrity_version(conn):
+  version = conn.execute("SELECT value FROM settings WHERE name='db_version'").fetchone()
+  if version != (__db_schema_version__,):
+    sys.exit('Unsupported backup database version')
+
+
 def verify_local(folder):
   db = Path(folder, 'msg-db.sqlite').absolute()
   counts = dict.fromkeys(range(-1, 4), 0)
@@ -2157,9 +2195,7 @@ def verify_local(folder):
     # Include migration in the scan and prevent concurrent reference changes.
     if not conn.in_transaction:
       conn.execute('BEGIN IMMEDIATE')
-    version = conn.execute("SELECT value FROM settings WHERE name='db_version'").fetchone()
-    if version != (__db_schema_version__,):
-      sys.exit('Unsupported backup database version')
+    check_integrity_version(conn)
     ensure_integrity_table(conn)
     # Only iterate the read-only index. Each lookup finishes before we update its row.
     for num, filename in conn.execute('SELECT message_num, message_filename FROM messages'):
@@ -2169,14 +2205,245 @@ def verify_local(folder):
       counts[score] += 1
       if reason:
         print(f'Message {num} ({filename}), confidence {score}: {reason}')
-      conn.execute('''INSERT INTO message_integrity (message_num, confidence, verified_at)
-                      VALUES (?, ?, CURRENT_TIMESTAMP)
-                      ON CONFLICT(message_num) DO UPDATE SET
-                        confidence=excluded.confidence, verified_at=excluded.verified_at''',
-                   (num, score))
+      record_confidence(conn, num, score)
   for score, count in counts.items():
     print(f'Confidence {score}: {count}')
   if counts[-1] or counts[0]:
+    sys.exit(1)
+
+
+PENDING_DIR = 'pending-repairs'
+QUARANTINE_DIR = 'quarantine'
+
+
+def has_table(conn, name):
+  return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                      (name,)).fetchone() is not None
+
+
+def record_pending(num, uid, filename, pending, local_hash, digest, size, reference, reference_size):
+  # Also keep historical references if automatic missing/empty recovery installed
+  # different Gmail bytes. There is no staged file to approve in that case.
+  sqlcur.execute('''CREATE TABLE IF NOT EXISTS pending_repairs (
+      message_num INTEGER NOT NULL, uid TEXT NOT NULL, message_filename TEXT NOT NULL,
+      pending_filename TEXT, local_sha256 TEXT,
+      gmail_sha256 TEXT NOT NULL, gmail_size INTEGER NOT NULL,
+      reference_sha256 TEXT NOT NULL, reference_size INTEGER, reference_estimate INTEGER,
+      PRIMARY KEY (message_num, reference_sha256, gmail_sha256))''')
+  sqlcur.execute('''INSERT INTO pending_repairs
+                    (message_num, uid, message_filename, pending_filename, local_sha256,
+                     gmail_sha256, gmail_size, reference_sha256, reference_size, reference_estimate)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            (SELECT gmail_size_estimate FROM message_integrity WHERE message_num=?))
+                    ON CONFLICT(message_num, reference_sha256, gmail_sha256) DO UPDATE SET
+                      pending_filename=excluded.pending_filename,
+                      local_sha256=excluded.local_sha256, message_filename=excluded.message_filename,
+                      reference_estimate=excluded.reference_estimate
+                    WHERE excluded.pending_filename IS NOT NULL''',
+                 (num, uid, filename, pending, local_hash, digest, size, reference, reference_size, num))
+  kind = 'Reference conflict' if reference.lower() != digest else 'Pending repair'
+  print(f'\n{kind} for Gmail ID {uid} (message {num}). Review with integrity-report.')
+
+
+def pending_rows(conn, uid=None):
+  if not has_table(conn, 'pending_repairs'):
+    return []
+  cur = conn.cursor()
+  cur.row_factory = sqlite3.Row
+  query = '''SELECT message_num, uid, message_filename, pending_filename, local_sha256,
+                    gmail_sha256, gmail_size, reference_sha256, reference_size, reference_estimate,
+                    lower(reference_sha256) != gmail_sha256 AS conflict
+             FROM pending_repairs'''
+  if uid is not None:
+    return cur.execute(query + ' WHERE uid=?', (uid,)).fetchall()
+  return cur.execute(query + ' ORDER BY message_num').fetchall()
+
+
+def retire_recovered_copy(num, uid, digest):
+  # A separate recovery (including a manual one) can make a pending repair
+  # obsolete. Leave the staged file alone outside an approved repair.
+  for row in pending_rows(sqlconn, uid):
+    if row['message_num'] == num and not row['conflict'] and row['gmail_sha256'] == digest:
+      sqlcur.execute('''DELETE FROM pending_repairs WHERE message_num=? AND uid=?
+                        AND reference_sha256=? AND gmail_sha256=?''',
+                     (num, uid, row['reference_sha256'], digest))
+      print(f"\n{uid} already recovered. Retained staged file {row['pending_filename']}")
+
+
+def integrity_report(folder):
+  db = Path(folder, 'msg-db.sqlite').absolute()
+  with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+    if not conn.in_transaction:
+      conn.execute('BEGIN')
+    check_integrity_version(conn)
+    total, = conn.execute('SELECT count(*) FROM messages').fetchone()
+    counts = {0: total}
+    if has_table(conn, 'message_integrity'):
+      counts = dict(conn.execute('''SELECT coalesce(confidence, 0), count(*)
+                                    FROM messages LEFT JOIN message_integrity USING (message_num)
+                                    GROUP BY coalesce(confidence, 0)'''))
+    print('Last recorded verification only. Current files have not been checked.')
+    print(f'Total messages: {total}')
+    for score in range(-1, 4):
+      count = counts.get(score, 0)
+      percent = 100 * count / total if total else 0
+      print(f'Confidence {score}: {count} ({percent:.2f}%)')
+    rows = pending_rows(conn)
+    conflicts = sum(row['conflict'] for row in rows)
+    print(f'Pending repairs: {len(rows) - conflicts}\nConflicts: {conflicts}')
+    for row in rows:
+      kind = 'Conflict' if row['conflict'] else 'Pending repair'
+      print(f"{kind} for Gmail ID {row['uid']} (message {row['message_num']})")
+      print(f"  Original: {row['message_filename']}")
+      if row['pending_filename']:
+        print(f"  Local SHA-256 at staging: {row['local_sha256'] or 'unavailable'}")
+        print(f"  Pending: {row['pending_filename']}")
+      else:
+        print('  Automatic missing/empty recovery installed the new Gmail copy.')
+      if row['conflict']:
+        length = f" ({row['reference_size']} bytes)" if row['reference_size'] is not None else ''
+        print(f"  Prior Gmail SHA-256: {row['reference_sha256']}{length}")
+      print(f"  Download SHA-256: {row['gmail_sha256']} ({row['gmail_size']} bytes)")
+
+
+def backup_file(folder, name, pending_num=None):
+  """Return a safe path and its size (None for non-regular files)."""
+  if not isinstance(name, str) or not name or '\x00' in name or '\\' in name:
+    raise ValueError('Unsafe filename')
+  relative = Path(name)
+  if relative.anchor or '..' in relative.parts or not relative.parts:
+    raise ValueError('Unsafe relative path')
+  if pending_num is not None:
+    if relative.parent != Path(PENDING_DIR) or not re.fullmatch(
+        rf'{pending_num}-[a-zA-Z0-9_-]+\.pending', relative.name):
+      raise ValueError('Unsafe pending path')
+  elif relative.parts[0] in (PENDING_DIR, QUARANTINE_DIR) or relative.suffix.lower() != '.eml':
+    raise ValueError('Unsafe message path')
+  path = folder / relative
+  if path.resolve() != path:
+    raise ValueError(f'Unsafe symlink in {name}')
+  info = path.lstat()
+  return path, info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def repair_directory(folder, name):
+  directory = folder / name
+  directory.mkdir(mode=0o700, exist_ok=True)
+  if not stat.S_ISDIR(directory.lstat().st_mode):
+    raise ValueError(f'Unsafe directory: {name}')
+  return directory
+
+
+def checked_pending(folder, row):
+  path, size = backup_file(folder, row['pending_filename'], row['message_num'])
+  if not size or size != row['gmail_size'] or file_sha256(path, size) != row['gmail_sha256']:
+    raise ValueError('Pending file differs from Gmail evidence')
+  return path
+
+
+def sync_directory(directory):
+  if hasattr(os, 'O_DIRECTORY'):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+      os.fsync(fd)
+    finally:
+      os.close(fd)
+
+
+def verified_temp(directory, source, size, digest, prefix='.gyb-', suffix=''):
+  """Write decoded Gmail bytes or stream a local copy into a new private file."""
+  temp = tempfile.NamedTemporaryFile(dir=directory, prefix=prefix, suffix=suffix, delete=False)
+  try:
+    with temp:
+      if isinstance(source, Path):
+        with source.open('rb') as src:
+          shutil.copyfileobj(src, temp, length=1024 * 1024)
+      elif temp.write(source) != size:
+        raise OSError('Incomplete message write')
+      temp.flush()
+      os.fsync(temp.fileno())
+    if digest is not None and file_sha256(temp.name, size) != digest:
+      raise OSError(f'File verification failed for {temp.name}')
+    return Path(temp.name)
+  except BaseException:
+    os.unlink(temp.name)
+    raise
+
+
+def file_identity(path):
+  info = path.lstat()
+  return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def install_repair(conn, folder, uid):
+  rows = pending_rows(conn, uid)
+  if not rows:
+    raise ValueError('No pending repair')
+  if len(rows) != 1 or rows[0]['conflict']:
+    raise ValueError('Unresolved reference conflict')
+  row = rows[0]
+  num = row['message_num']
+  evidence = conn.execute('''SELECT message_num, message_filename, gmail_sha256, original_size,
+                                    gmail_size_estimate
+                             FROM uids JOIN messages USING (message_num)
+                             JOIN message_integrity USING (message_num) WHERE uid=?''',
+                          (uid,)).fetchone()
+  snapshot = (num, row['message_filename'], row['reference_sha256'], row['reference_size'],
+              row['reference_estimate'])
+  if evidence != snapshot or row['gmail_size'] != row['reference_size']:
+    raise ValueError('Message or Gmail evidence changed since staging')
+  pending = checked_pending(folder, row)
+  original, size = backup_file(folder, row['message_filename'])
+  before = file_identity(original)
+  if not size or file_sha256(original, size) != row['local_sha256']:
+    raise ValueError('Original changed since staging')
+
+  # Copy both sources. Until commit, even interruption after replace leaves
+  # the old bytes in quarantine and the verified download in its staged file.
+  quarantine = repair_directory(folder, QUARANTINE_DIR)
+  temp = verified_temp(original.parent, pending, row['gmail_size'], row['gmail_sha256'])
+  try:
+    saved = verified_temp(quarantine, original, size, row['local_sha256'], f'{num}-')
+    sync_directory(quarantine)
+    sync_directory(folder)
+    if original.resolve() != original or file_identity(original) != before:
+      raise ValueError('Original changed during repair')
+    os.replace(temp, original)
+    sync_directory(original.parent)
+  finally:
+    if temp.exists():
+      temp.unlink()
+  if file_sha256(original, row['gmail_size']) != row['gmail_sha256']:
+    raise OSError(f'Installed file verification failed. Original saved in {saved}')
+  record_confidence(conn, num, 3)
+  conn.execute('DELETE FROM pending_repairs WHERE message_num=? AND uid=?', (num, uid))
+  return pending, saved
+
+
+def repair_local(folder, selected):
+  folder = Path(folder).resolve()
+  db = folder / 'msg-db.sqlite'
+  if db.is_symlink():
+    sys.exit('Unsafe backup database path')
+  failed = False
+  with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True)) as conn:
+    check_integrity_version(conn)
+    for uid in dict.fromkeys(selected):
+      try:
+        with conn:
+          if not conn.in_transaction:
+            conn.execute('BEGIN IMMEDIATE')
+          pending, saved = install_repair(conn, folder, uid)
+      except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f'Cannot repair {uid}: {exc}', file=sys.stderr)
+        failed = True
+        continue
+      print(f'Repaired {uid}. Original saved in {saved}')
+      try:
+        pending.unlink()
+      except OSError as exc:
+        print(f'Could not remove staged copy {pending}: {exc}', file=sys.stderr)
+  if failed:
     sys.exit(1)
 
 
@@ -2288,7 +2555,7 @@ def refresh_message(request_id, response, exception):
   if exception is not None:
     raise exception
   # Gmail omits labelIds for an unlabelled message. Only a successful,
-  # ID-checked minimal read may replace this message's labels.
+  # ID-checked minimal or raw read may replace this message's labels.
   label_ids = response.get('labelIds', [])
   if not isinstance(label_ids, list) or not all(isinstance(label, str) for label in label_ids):
     raise ValueError(f"Invalid labelIds for {request_id}")
@@ -2365,18 +2632,185 @@ def backup_chat(request_id, response, exception):
   save_message(response, labels, message.as_string().encode())
 
 
+def decode_message(response):
+  raw = response['raw']
+  if not raw:
+    raise ValueError(f"Empty raw message {response['id']}")
+  content = base64.b64decode(raw, altchars=b'-_', validate=True)
+  return content, hashlib.sha256(content).hexdigest()
+
+
+def record_download(num, response, digest, size, score):
+  sqlcur.execute("""INSERT INTO message_integrity
+                    (message_num, gmail_sha256, gmail_size_estimate, original_size,
+                     confidence, verified_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(message_num) DO UPDATE SET
+                      gmail_sha256=excluded.gmail_sha256,
+                      gmail_size_estimate=excluded.gmail_size_estimate,
+                      original_size=excluded.original_size,
+                      confidence=excluded.confidence, verified_at=excluded.verified_at""",
+                 (num, digest, gmail_size_estimate(response), size, score))
+
+
+def integrity_for_uid(uid):
+  return sqlcur.execute('''SELECT message_num, message_filename, gmail_sha256, original_size,
+                                  gmail_size_estimate, confidence,
+                                  EXISTS (SELECT 1 FROM labels
+                                          WHERE labels.message_num = messages.message_num
+                                          AND label IN ('CHAT', 'CHATS'))
+                           FROM uids JOIN messages USING (message_num)
+                           LEFT JOIN message_integrity USING (message_num) WHERE uid=?''',
+                        (uid,)).fetchone()
+
+
+def plan_online_backup(messages):
+  """Keep Gmail order within each priority. Only raw comparisons consume the limit."""
+  folder = Path(options.local_folder).resolve()
+  backups, existing = [], []
+  failures, legacy = [], []
+  pending = {}
+  for row in pending_rows(sqlconn):
+    if row['pending_filename']:
+      pending.setdefault(row['message_num'], []).append(row)
+  with sqlconn:
+    for message in messages:
+      uid = message['id']
+      info = integrity_for_uid(uid)
+      if not info:
+        backups.append(uid)
+        continue
+      num, filename, reference, exact, estimate, score, is_chat = info
+      if is_chat:
+        # Synthetic chat files cannot be compared to raw Gmail messages.
+        existing.append(uid)
+        continue
+      try:
+        _, size = backup_file(folder, filename)
+      except FileNotFoundError:
+        backups.append(uid)
+        continue
+      except (OSError, ValueError) as exc:
+        print(f'Cannot verify {uid}: {exc}', file=sys.stderr)
+        record_confidence(sqlconn, num, 0)
+        existing.append(uid)
+        continue
+      if size == 0:
+        backups.append(uid)
+        continue
+      existing.append(uid)
+      if size is None:
+        print(f'Integrity failure for Gmail ID {uid} ({filename}): not a regular file', file=sys.stderr)
+        record_confidence(sqlconn, num, -1)
+        continue
+      if reference is not None or (isinstance(exact, int) and exact >= 0 and size != exact):
+        score, reason = check_local_message(folder, filename, reference, estimate, exact)
+        record_confidence(sqlconn, num, score)
+        if score == -1:
+          print(f'Integrity failure for Gmail ID {uid} ({filename}): {reason}', file=sys.stderr)
+        elif score == 0:
+          print(f'Cannot verify {uid}: {reason}', file=sys.stderr)
+        if score == 3 and num in pending:
+          retire_recovered_copy(num, uid, reference.lower())
+        if score != -1:
+          continue
+
+      for row in pending.get(num, ()):
+        try:
+          checked_pending(folder, row)
+        except (FileNotFoundError, ValueError):
+          continue  # Another staged version may still be valid.
+        except OSError as exc:
+          print(f'Cannot check pending repair for {uid}: {exc}', file=sys.stderr)
+        break  # A valid copy or a temporary access error prevents another download.
+      else:
+        candidates = failures if score == -1 else legacy
+        candidates.append((uid, estimate))
+  selected = dict(islice(chain(failures, legacy), options.verify_limit))
+  refresh = [uid for uid in existing if uid not in selected]
+  return backups, selected, refresh
+
+
+def verify_message(request_id, response, exception):
+  if exception is not None:
+    raise exception
+  if options.refresh:
+    refresh_message(request_id, response, None)
+  label_ids = response.get('labelIds', [])
+  if 'CHAT' in label_ids or 'CHATS' in label_ids:
+    return False
+  content, digest = decode_message(response)
+  folder = Path(options.local_folder).resolve()
+  num, filename, reference, exact, *_ = integrity_for_uid(request_id)
+  conflict = reference is not None and reference.lower() != digest
+  try:
+    path, size = backup_file(folder, filename)
+    if not size:
+      raise OSError('Original is no longer a nonempty regular file')
+    local_hash = file_sha256(path, size)
+  except (OSError, ValueError) as exc:
+    # A failed comparison is not proof of damage. Keep the new Gmail evidence,
+    # but never offer an ordinary repair without a snapshot of the original.
+    print(f'Cannot compare {request_id}: {exc}', file=sys.stderr)
+    if not conflict:
+      record_download(num, response, digest, len(content), 0)
+      return
+    local_hash = None
+  else:
+    if not conflict and size == len(content) and local_hash == digest:
+      record_download(num, response, digest, len(content), 3)
+      return
+
+  directory = repair_directory(folder, PENDING_DIR)
+  staged = verified_temp(directory, content, len(content), digest, f'{num}-', '.pending')
+  sync_directory(directory)
+  sync_directory(folder)
+  if conflict:
+    record_confidence(sqlconn, num, -1 if local_hash else 0)
+  else:
+    # The reference belongs to Gmail, even when the file on disk fails it.
+    reference, exact = digest, len(content)
+    record_download(num, response, digest, exact, -1)
+  record_pending(num, request_id, filename, str(staged.relative_to(folder)), local_hash,
+                 digest, len(content), reference, exact)
+
+
+def download_raw_messages(ids, callback, sizes=None):
+  """Batch backup and verification reads under the same memory and quota controls."""
+  limit = options.memory_limit * 1024 * 1024
+  if limit and sizes is None:
+    sizes = getSizeOfMessages(ids, gmail)
+  completed = batch_size = 0
+  batch = {}
+  progress = 'backed up' if callback is backup_message else 'compared'
+  for uid in ids:
+    size = 0
+    if limit:
+      # No extra minimal request for verification. Isolate unknown-size reads.
+      estimate = sizes[uid]
+      size = estimate if isinstance(estimate, int) and estimate > 0 else limit
+    if batch and (len(batch) >= min(options.batch_size, READ_LIMIT) or
+                  (limit and batch_size + size >= limit)):
+      completed += executeReadBatch(gmail, batch, callback, sqlconn)
+      rewrite_line(f'{progress} {completed} of {len(ids)} messages')
+      batch = {}
+      batch_size = 0
+    batch[uid] = gmail.users().messages().get(userId='me', id=uid, format='raw',
+                                             fields='id,labelIds,internalDate,raw,sizeEstimate')
+    batch_size += size
+  if batch:
+    completed += executeReadBatch(gmail, batch, callback, sqlconn)
+    rewrite_line(f'{progress} {completed} of {len(ids)} messages')
+  print('\n')
+
+
 def backup_message(request_id, response, exception):
   if exception is not None:
     raise exception
   labelIds = response.get('labelIds', [])
   if 'CHATS' in labelIds or 'CHAT' in labelIds: # skip CHATS
     return False
-  raw_message = response['raw']
-  if not raw_message:
-    raise ValueError(f"Empty raw message {request_id}")
-  full_message = base64.b64decode(raw_message, altchars=b'-_', validate=True)
-  save_message(response, labelIdsToLabels(labelIds), full_message,
-               gmail_sha256=hashlib.sha256(full_message).hexdigest())
+  content, digest = decode_message(response)
+  save_message(response, labelIdsToLabels(labelIds), content, gmail_sha256=digest)
 
 
 def save_message(response, labels, content, *, gmail_sha256=None):
@@ -2397,7 +2831,8 @@ def save_message(response, labels, content, *, gmail_sha256=None):
   # A missing or empty file can still have a UID and a restore checkpoint.
   # Replacing just the UID would leave the old messages row eligible for restore.
   existing = sqlcur.execute(
-      'SELECT message_num FROM uids JOIN messages USING (message_num) WHERE uid = ?',
+      '''SELECT message_num, gmail_sha256, original_size FROM uids JOIN messages USING (message_num)
+         LEFT JOIN message_integrity USING (message_num) WHERE uid = ?''',
       (uid,)).fetchone()
   if existing:
     message_num = existing[0]
@@ -2414,32 +2849,22 @@ def save_message(response, labels, content, *, gmail_sha256=None):
 
   # Write beside the target so a short write or interruption cannot leave
   # a partial .eml that the next run would consider already backed up.
-  temp = tempfile.NamedTemporaryFile(dir=directory, prefix='.gyb-', delete=False)
+  temp = verified_temp(directory, content, len(content), gmail_sha256)
   try:
-    with temp:
-      if temp.write(content) != len(content):
-        raise OSError("Incomplete message write")
-      temp.flush()
-      os.fsync(temp.fileno())
     if gmail_sha256 is not None:
-      if file_sha256(temp.name, len(content)) != gmail_sha256:
-        raise OSError(f'Download verification failed for {uid}')
-      sqlcur.execute("""INSERT INTO message_integrity
-                        (message_num, gmail_sha256, gmail_size_estimate, original_size,
-                         confidence, verified_at) VALUES (?, ?, ?, ?, 3, CURRENT_TIMESTAMP)
-                        ON CONFLICT(message_num) DO UPDATE SET
-                          gmail_sha256=excluded.gmail_sha256,
-                          gmail_size_estimate=excluded.gmail_size_estimate,
-                          original_size=excluded.original_size,
-                          confidence=excluded.confidence, verified_at=excluded.verified_at""",
-                     (message_num, gmail_sha256, gmail_size_estimate(response), len(content)))
+      if existing and existing[1] is not None and existing[1].lower() != gmail_sha256:
+        record_pending(message_num, uid, filename, None, None, gmail_sha256, len(content),
+                       existing[1], existing[2])
+      elif existing:
+        retire_recovered_copy(message_num, uid, gmail_sha256)
+      record_download(message_num, response, gmail_sha256, len(content), 3)
     else:
       # Synthetic chat replacements cannot inherit raw Gmail evidence.
       sqlcur.execute('DELETE FROM message_integrity WHERE message_num = ?', (message_num,))
-    os.replace(temp.name, destination)
+    os.replace(temp, destination)
   except BaseException:
     try:
-      os.unlink(temp.name)
+      temp.unlink()
     except FileNotFoundError:
       pass
     raise
@@ -2674,8 +3099,12 @@ def _run(parsed):
   if options.shortversion:
     sys.stdout.write(__version__)
     sys.exit(0)
-  if options.action == 'verify-local':
+  if options.action in ('verify-local', 'repair-local', 'integrity-report'):
     try:
+      if options.action == 'repair-local':
+        return repair_local(options.local_folder, options.repair_message)
+      if options.action == 'integrity-report':
+        return integrity_report(options.local_folder)
       return verify_local(options.local_folder)
     except sqlite3.Error as exc:
       sys.exit(f'Cannot verify backup database: {exc}')
@@ -2800,41 +3229,23 @@ def _run(parsed):
     messages_to_refresh = []
     # Determine which messages from the search we haven't processed before.
     print("GYB needs to examine %s messages" % len(messages_to_process))
-    for message_num in messages_to_process:
-      if not newDB and message_is_backed_up(message_num['id'], sqlcur, sqlconn,
-        options.local_folder):
-        messages_to_refresh.append(message_num['id'])
-      else:
-        messages_to_backup.append(message_num['id'])
+    if options.verify_online:
+      messages_to_backup, comparisons, messages_to_refresh = plan_online_backup(messages_to_process)
+    else:
+      for message_num in messages_to_process:
+        if not newDB and message_is_backed_up(message_num['id'], sqlcur, sqlconn,
+          options.local_folder):
+          messages_to_refresh.append(message_num['id'])
+        else:
+          messages_to_backup.append(message_num['id'])
     print("GYB already has a backup of %s messages" %
       (len(messages_to_process) - len(messages_to_backup)))
-    backup_count = len(messages_to_backup)
-    print("GYB needs to backup %s messages" % backup_count)
-    if options.memory_limit:
-      memory_limit = options.memory_limit * 1024 * 1024
-      message_sizes = getSizeOfMessages(messages_to_backup, gmail)
-      request_size = 0
-    backed_up_messages = 0
-    gbatch = {}
-    for a_message in messages_to_backup:
-      if options.memory_limit:
-        request_size += message_sizes[a_message]
-      if len(gbatch) >= min(options.batch_size, READ_LIMIT) or (options.memory_limit and request_size >= memory_limit):
-        backed_up_messages += executeReadBatch(gmail, gbatch, backup_message, sqlconn)
-        gbatch = {}
-        if options.memory_limit:
-          request_size = message_sizes[a_message]
-        rewrite_line("backed up %s of %s messages" %
-          (backed_up_messages, backup_count))
-      gbatch[a_message] = gmail.users().messages().get(userId='me',
-        id=a_message, format='raw',
-        fields='id,labelIds,internalDate,raw,sizeEstimate')
-    if gbatch:
-      backed_up_messages += executeReadBatch(gmail, gbatch, backup_message, sqlconn)
-      rewrite_line("backed up %s of %s messages" %
-        (backed_up_messages, backup_count))
-    print("\n")
- 
+    print("GYB needs to backup %s messages" % len(messages_to_backup))
+    download_raw_messages(messages_to_backup, backup_message)
+    if options.verify_online:
+      print(f'GYB selected {len(comparisons)} existing messages for online comparison')
+      download_raw_messages(comparisons.keys(), verify_message, sizes=comparisons)
+
     if not options.refresh:
       messages_to_refresh = []
     refreshed_messages = 0

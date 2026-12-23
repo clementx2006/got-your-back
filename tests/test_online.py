@@ -149,6 +149,36 @@ class OnlineTests(unittest.TestCase):
                            ('Messages backed up', 0), ('Accounted quota units', 225)]:
             self.assertRegex(self.stderr.getvalue(), rf'{key}:\s+{value}\b')
 
+    def test_saved_chat_labels_do_not_consume_verification_limit(self):
+        for uid, label, score in [('a', 'CHAT', 0), ('b', 'CHATS', -1)]:
+            self.message(uid, score=score)
+            self.db.execute('INSERT INTO labels SELECT message_num, ? FROM uids WHERE uid=?',
+                            (label, uid))
+        self.message('first', local=b'new')
+        self.message('second', local=b'new')
+        args = ('--verify-online', '--verify-limit', '1')
+        self.backup(*args, '--fast-incremental')
+        self.assertEqual(self.reads, [('first', 'raw')])
+        self.backup(*args)
+        self.assertEqual(self.reads, [('second', 'raw'), ('a', 'minimal'),
+                                      ('b', 'minimal'), ('first', 'minimal')])
+        for uid in ('first', 'second'):
+            self.assertEqual(self.evidence(uid), (sha(b'new'), 3, 3))
+
+    def test_limit_does_not_hide_local_hash_and_exact_size_failures(self):
+        self.message('hash', reference=b'new', score=3)
+        self.message('size')
+        self.db.execute('INSERT INTO message_integrity (message_num, original_size) '
+                        "SELECT message_num, 4 FROM uids WHERE uid='size'")
+        self.db.commit()
+        self.backup('--verify-online', '--verify-limit', '0', '--fast-incremental')
+        self.assertEqual(self.reads, [])
+        self.assertEqual(self.evidence('hash'), (sha(b'new'), 3, -1))
+        self.assertEqual(self.evidence('size'), (None, 4, -1))
+        for uid, reason in [('hash', 'SHA-256 mismatch'), ('size', 'exact size mismatch')]:
+            self.assertIn(f'Integrity failure for Gmail ID {uid} ({uid}.eml): {reason}',
+                          self.stderr.getvalue())
+
     def test_zero_limit_still_checks_hashes_and_recovers_files(self):
         self.message('legacy')
         self.message('failure', reference=b'new', score=3)
@@ -216,6 +246,20 @@ class OnlineTests(unittest.TestCase):
         self.assertEqual(self.reads, [])
         self.refuse()
         self.assertEqual(path.read_bytes(), b'old')
+        self.assertEqual(self.staged().read_bytes(), b'new')
+
+    def test_same_length_gmail_conflict_preserves_historical_evidence(self):
+        path = self.message('a', local=b'bad', remote=b'new', reference=b'old', score=3)
+        self.backup('--verify-online')
+        self.refuse()
+        self.assertIn('Unresolved reference conflict', self.stderr.getvalue())
+        self.assertEqual(self.evidence(), (sha(b'old'), 3, -1))
+        self.assertEqual(self.db.execute('SELECT gmail_size_estimate FROM message_integrity')
+                         .fetchone(), (37,))
+        self.assertEqual(self.db.execute('SELECT reference_sha256, reference_size, '
+                                         'gmail_sha256, gmail_size FROM pending_repairs').fetchone(),
+                         (sha(b'old'), 3, sha(b'new'), 3))
+        self.assertEqual(path.read_bytes(), b'bad')
         self.assertEqual(self.staged().read_bytes(), b'new')
 
     def test_changed_automatic_recovery_keeps_historical_reference(self):

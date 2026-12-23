@@ -2654,7 +2654,10 @@ def record_download(num, response, digest, size, score):
 
 def integrity_for_uid(uid):
   return sqlcur.execute('''SELECT message_num, message_filename, gmail_sha256, original_size,
-                                  gmail_size_estimate, confidence
+                                  gmail_size_estimate, confidence,
+                                  EXISTS (SELECT 1 FROM labels
+                                          WHERE labels.message_num = messages.message_num
+                                          AND label IN ('CHAT', 'CHATS'))
                            FROM uids JOIN messages USING (message_num)
                            LEFT JOIN message_integrity USING (message_num) WHERE uid=?''',
                         (uid,)).fetchone()
@@ -2673,7 +2676,11 @@ def plan_online_backup(messages):
       if not info:
         backups.append(uid)
         continue
-      num, filename, reference, exact, estimate, score = info
+      num, filename, reference, exact, estimate, score, is_chat = info
+      if is_chat:
+        # Synthetic chat files cannot be compared to raw Gmail messages.
+        existing.append(uid)
+        continue
       try:
         _, size = backup_file(folder, filename)
       except FileNotFoundError:
@@ -2689,21 +2696,20 @@ def plan_online_backup(messages):
         continue
       existing.append(uid)
       if size is None:
-        print(f'Cannot verify {uid}: not a regular file', file=sys.stderr)
+        print(f'Integrity failure for Gmail ID {uid} ({filename}): not a regular file', file=sys.stderr)
         record_confidence(sqlconn, num, -1)
         continue
-      if reference is not None:
+      if reference is not None or (isinstance(exact, int) and exact >= 0 and size != exact):
         score, reason = check_local_message(folder, filename, reference, estimate, exact)
         record_confidence(sqlconn, num, score)
-        if score == 0:
+        if score == -1:
+          print(f'Integrity failure for Gmail ID {uid} ({filename}): {reason}', file=sys.stderr)
+        elif score == 0:
           print(f'Cannot verify {uid}: {reason}', file=sys.stderr)
         if score == 3 and num in pending:
           retire_recovered_copy(num, uid, reference.lower())
         if score != -1:
           continue
-      elif isinstance(exact, int) and exact >= 0 and size != exact:
-        score = -1
-        record_confidence(sqlconn, num, score)
 
       if num in pending:
         try:
@@ -2731,7 +2737,7 @@ def verify_message(request_id, response, exception):
     return False
   content, digest = decode_message(response)
   folder = Path(options.local_folder).resolve()
-  num, filename, reference, exact, _, _ = integrity_for_uid(request_id)
+  num, filename, reference, exact, *_ = integrity_for_uid(request_id)
   conflict = reference is not None and reference.lower() != digest
   try:
     path, size = backup_file(folder, filename)

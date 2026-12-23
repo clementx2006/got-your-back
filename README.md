@@ -194,6 +194,13 @@ unique copy in `quarantine/`, atomically replaces the original and verifies
 the installed file before recording score 3. Each repair commits separately.
 Any refusal or failure gives a nonzero exit status.
 
+If the original changed after staging, use `integrity-report` to locate both
+files. For an ordinary pending repair, save a copy of the changed original
+and move the staged file to a separate safe location outside the backup.
+Leave the original in place and rerun `backup --verify-online` with the
+message in scope. Review the new comparison before approving any repair.
+Keep both copies for manual review if Gmail is unavailable or GYB reports a conflict.
+
 Keep the backup idle during verification and repair. An interruption after
 replacement can leave a pending entry alongside the installed file. Keep
 the quarantine and staged copies. A subsequent `--verify-online` check can

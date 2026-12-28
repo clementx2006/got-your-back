@@ -150,34 +150,45 @@ Normal backup still recovers missing or empty files and skips nonempty files.
 
 ## Check backup health and save database snapshots
 
-Run these offline on an idle local backup. Both require `--local-folder`
-and an existing `msg-db.sqlite`. Neither needs Gmail credentials.
-
-```sh
-gyb --action health-report --local-folder "$HOME/Mail"
-gyb --action snapshot-db --local-folder "$HOME/Mail" --snapshot-keep 14
-```
+Run both actions on an idle local backup. Changes during a scan can make
+the report inconsistent. Both work offline without Gmail credentials and
+require `--local-folder` with an existing `msg-db.sqlite`.
 
 `health-report` checks SQLite and counts missing, empty and untracked
-`.eml` files, pending repairs and conflicts. Recorded confidence scores
-are historical and do not affect the exit status. The check reads no
-message contents and changes no scores. Use `verify-local` to check hashes.
+`.eml` files, pending repairs and conflicts. It lists up to five paths per
+file issue. It reads no message contents and changes no scores.
+
+Confidence `-1` means the message failed its last recorded verification.
+Run `verify-local` to recheck messages and update scores. Scores 0–2
+alone do not indicate a problem.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | No problems detected. |
-| 1 | Database corruption, file problems, pending repairs or conflicts. |
-| 2 | Check incomplete, including inaccessible files, a missing database or a nonempty SQLite write-ahead log. |
+| 1 | Recorded verification failures (`-1`), database corruption, file problems, pending repairs or conflicts. |
+| 2 | Check incomplete, even if problems were found. Examples include inaccessible files, a missing database or a nonempty SQLite write-ahead log. |
 
 `snapshot-db` saves a private, validated copy of the database in
-`db-snapshots/`. It keeps 14 snapshots by default. Set `--snapshot-keep`
+`db-snapshots/`. The filesystem must support hard links.
+GYB keeps 14 snapshots by default. Set `--snapshot-keep`
 to a positive integer. Pruning follows a successful snapshot. Snapshots
 exclude message files. GYB never restores the database automatically.
 
-For a daily health check at 04:00 after backup, add this line to crontab.
+For a daily cron job, run the actions in sequence from one script.
+After a successful backup, this runs the snapshot even if the check
+finds problems. A failed health check takes priority in the script's exit status.
 
-```cron
-0 4 * * * "$HOME/bin/gyb/gyb" --action health-report --local-folder "$HOME/Mail"
+```sh
+#!/bin/sh
+gyb="$HOME/bin/gyb/gyb"
+folder="$HOME/Mail"
+"$gyb" --action backup --email user@example.com --local-folder "$folder" || exit $?
+health=0
+"$gyb" --action health-report --local-folder "$folder" || health=$?
+snapshot=0
+"$gyb" --action snapshot-db --local-folder "$folder" || snapshot=$?
+[ "$health" -eq 0 ] || exit "$health"
+exit "$snapshot"
 ```
 
 ## Compare existing mail with Gmail

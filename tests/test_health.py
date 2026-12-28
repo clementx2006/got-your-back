@@ -195,13 +195,69 @@ class HealthTests(LocalBackup):
         for i, score in enumerate((-1, None, 1, 2, 3)):
             self.message(f'{i}.eml', score=score)
         before = self.contents()
-        report = self.invoke()
+        report = self.invoke(status=1)
         self.assertEqual(before, self.contents())
         for field in ('SQLite database: OK', 'Total messages: 5', 'Last recorded confidence',
-                      'Current files', 'Overall backup health: HEALTHY'):
+                      'Messages that failed their last recorded verification: 1', 'verify-local',
+                      'Current files', 'Overall backup health: PROBLEMS'):
             self.assertIn(field, report)
         for score in range(-1, 4):
             self.assertIn(f'Confidence {score}: 1 (20.00%)', report)
+
+    def test_unverified_and_lower_positive_scores_are_healthy(self):
+        for i, score in enumerate((None, 0, 1, 2)):
+            self.message(f'{i}.eml', score=score)
+        report = self.invoke()
+        self.assertIn('Messages that failed their last recorded verification: 0', report)
+        self.assertIn('Overall backup health: HEALTHY', report)
+
+    def test_incomplete_takes_priority_over_historical_failures(self):
+        self.message('first.eml', score=-1)
+        self.message('second.eml', score=-1)
+        before = self.contents()
+        with patch('os.scandir', side_effect=PermissionError):
+            report = self.invoke(status=2)
+        self.assertIn('Messages that failed their last recorded verification: 2', report)
+        self.assertIn('Overall backup health: INCOMPLETE', report)
+        self.assertEqual(before, self.contents())
+
+    def save_during_scan(self):
+        # A second connection must be able to commit immediately in rollback mode.
+        self.db.execute('PRAGMA busy_timeout=0')
+        with patch.dict(sqlite3.adapters), patch.object(gyb, 'sqlcur', self.db.cursor(), create=True), self.db:
+            sqlite3.register_adapter(gyb.datetime.datetime, gyb.adapt_datetime_epoch)
+            gyb.save_message({'id': 'new', 'internalDate': '1000'}, ['INBOX'], b'new mail')
+
+    def test_backup_can_commit_during_directory_scan(self):
+        self.message('first.eml')
+        scan = os.scandir
+        saved = False
+
+        def overlapping_scan(fd):
+            nonlocal saved
+            if not saved:
+                self.save_during_scan()
+                saved = True
+            return scan(fd)
+
+        with patch('os.scandir', side_effect=overlapping_scan):
+            report = self.invoke()
+        self.assertTrue(saved)
+        self.assertIn('Total messages: 2', report)
+        self.assertIn('Untracked message files: 0', report)
+
+    def test_backup_can_commit_during_recorded_file_checks(self):
+        self.message('first.eml')
+        size = gyb_health.message_size
+
+        def overlapping_check(fd, name):
+            self.save_during_scan()
+            return size(fd, name)
+
+        with patch.object(gyb_health, 'message_size', side_effect=overlapping_check):
+            report = self.invoke()
+        self.assertIn('Total messages: 1', report)
+        self.assertIn('Total messages: 2', self.invoke())
 
     def test_empty_backup_and_storage_exclusions(self):
         for name in ('pending-repairs', 'quarantine', 'db-snapshots'):
@@ -226,8 +282,30 @@ class HealthTests(LocalBackup):
         self.assertEqual(before, self.contents())
         for field in ('Missing message files: 2', 'Empty message files: 1',
                       'Untracked message files: 2', 'Confidence 3: 4 (100.00%)',
+                      'missing/folder/a.eml', 'missing.eml', 'empty.eml',
+                      '2026/1/1/orphan.EML', 'orphan.eml',
                       'Overall backup health: PROBLEMS'):
             self.assertIn(field, report)
+
+    def test_path_samples_are_bounded_per_category_with_full_totals(self):
+        for i in range(25):
+            self.message(f'absent/{i}.eml', None)
+            self.message(f'empty/{i}.eml', b'')
+            (self.folder / f'orphan-{i}.eml').touch()
+        report = self.invoke(status=1)
+        for kind in ('Missing', 'Empty', 'Untracked'):
+            self.assertIn(f'{kind} message files: 25', report)
+        for prefix in ('absent/', 'empty/', 'orphan-'):
+            self.assertEqual(report.count(prefix), 5)
+        self.assertEqual(report.count('20 more'), 3)
+
+    def test_paths_cannot_inject_log_lines_or_unbounded_text(self):
+        self.message('missing/\n\x1b[31m' + 'x' * 10000 + '.eml', None)
+        report = self.invoke(status=1)
+        self.assertIn('missing/', report)
+        self.assertNotIn('\x1b', report)
+        self.assertNotIn('missing/\n', report)
+        self.assertLess(len(report), 1000)
 
     def test_untracked_alone_is_a_problem(self):
         (self.folder / 'extra.eml').touch()
@@ -256,6 +334,7 @@ class HealthTests(LocalBackup):
             for missing in (0, 1):
                 report = self.invoke(status=2)
                 self.assertIn('Inaccessible or unsafe message files: 1', report)
+                self.assertIn('unreadable.eml', report)
                 self.assertIn('Empty message files: 0', report)
                 self.assertIn(f'Missing message files: {missing}', report)
                 self.assertIn('INCOMPLETE', report)
@@ -265,6 +344,25 @@ class HealthTests(LocalBackup):
         self.message()
         with patch('os.scandir', side_effect=PermissionError):
             self.assertIn('Directory scan errors: 1', self.invoke(status=2))
+
+    def test_directory_errors_and_inaccessible_paths_have_separate_limits(self):
+        for i in range(12):
+            self.message(f'blocked-{i}/mail.eml')
+        open_directory = gyb_health.open_directory
+
+        def denied(folder, relative):
+            if relative.name.startswith('blocked-'):
+                raise PermissionError
+            return open_directory(folder, relative)
+
+        with patch.object(gyb_health, 'open_directory', side_effect=denied):
+            report = self.invoke(status=2)
+        self.assertIn('Directory scan errors: 12', report)
+        self.assertIn('Inaccessible or unsafe message files: 12', report)
+        self.assertIn('Missing message files: 0', report)
+        self.assertEqual(report.count('blocked-'), 10)
+        self.assertEqual(report.count('/mail.eml'), 5)
+        self.assertEqual(report.count('7 more'), 2)
 
     def test_unsafe_recorded_paths_and_links_never_followed(self):
         outside = self.root / 'outside.eml'

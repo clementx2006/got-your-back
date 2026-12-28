@@ -2294,13 +2294,17 @@ def retire_recovered_copy(num, uid, digest):
       print(f"\n{uid} already recovered. Retained staged file {row['pending_filename']}")
 
 
-def report_confidence(conn):
+def confidence_counts(conn):
   total, = conn.execute('SELECT count(*) FROM messages').fetchone()
   counts = {0: total}
   if has_table(conn, 'message_integrity'):
     counts = dict(conn.execute('''SELECT coalesce(confidence, 0), count(*)
                                   FROM messages LEFT JOIN message_integrity USING (message_num)
                                   GROUP BY coalesce(confidence, 0)'''))
+  return total, counts
+
+
+def report_confidence(total, counts):
   print(f'Total messages: {total}')
   for score in range(-1, 4):
     count = counts.get(score, 0)
@@ -2315,7 +2319,7 @@ def integrity_report(folder):
       conn.execute('BEGIN')
     check_integrity_version(conn)
     print('Last recorded verification only. Current files have not been checked.')
-    report_confidence(conn)
+    report_confidence(*confidence_counts(conn))
     rows = pending_rows(conn)
     conflicts = sum(row['conflict'] for row in rows)
     print(f'Pending repairs: {len(rows) - conflicts}\nConflicts: {conflicts}')
@@ -2443,17 +2447,25 @@ def repair_candidates(conn):
 def health_report(folder):
   try:
     folder = Path(folder).absolute()
+    excluded = {PENDING_DIR, QUARANTINE_DIR, gyb_health.SNAPSHOTS}
+    # Keep both filesystem passes outside the transaction so a backup can commit.
+    indexed, scan_errors = gyb_health.scan_folder(folder, excluded)
     with gyb_health.backup_connection(folder) as conn:
       gyb_health.check_database(conn, __db_schema_version__)
-      print('SQLite database: OK')
-      print('Last recorded confidence (historical)')
-      report_confidence(conn)
+      total, counts = confidence_counts(conn)
       candidates = repair_candidates(conn)
-      conflicts = sum(row is None for row in candidates.values())
-      print(f'Pending repairs: {len(candidates) - conflicts}\nConflicts: {conflicts}')
-      problems, incomplete = gyb_health.check_files(
-          folder, conn.execute('SELECT message_filename FROM messages'),
-          {PENDING_DIR, QUARANTINE_DIR, gyb_health.SNAPSHOTS})
+      filenames = [name for name, in conn.execute('SELECT message_filename FROM messages')]
+
+    print('SQLite database: OK')
+    print('Last recorded confidence (historical)')
+    report_confidence(total, counts)
+    failed = counts.get(-1, 0)
+    print(f'Messages that failed their last recorded verification: {failed}')
+    if failed:
+      print('Run verify-local to recheck these messages and update the recorded scores.')
+    conflicts = sum(row is None for row in candidates.values())
+    print(f'Pending repairs: {len(candidates) - conflicts}\nConflicts: {conflicts}')
+    problems, incomplete = gyb_health.check_files(folder, filenames, excluded, indexed, scan_errors)
   except (sqlite3.Error, OSError, ValueError, KeyboardInterrupt, MemoryError) as exc:
     # Extended SQLite result codes have the primary result in the low byte.
     code = getattr(exc, 'sqlite_errorcode', 0) & 255
@@ -2466,7 +2478,7 @@ def health_report(folder):
   if incomplete:
     print('Overall backup health: INCOMPLETE')
     sys.exit(2)
-  if problems or candidates:
+  if problems or candidates or failed:
     print('Overall backup health: PROBLEMS')
     sys.exit(1)
   print('Overall backup health: HEALTHY')

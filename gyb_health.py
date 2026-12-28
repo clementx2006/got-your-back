@@ -35,14 +35,19 @@ def check_schema(conn, version):
     conn.execute('SELECT message_num, message_filename FROM messages LIMIT 0')
 
 
-@contextmanager
-def backup_connection(folder, *, snapshot=False):
-    """Never create a source database or silently discard committed WAL pages."""
+def backup_path(folder):
     if not stat.S_ISDIR(folder.lstat().st_mode):
         raise ValueError('Unsafe backup folder')
     db = folder / 'msg-db.sqlite'
     if not stat.S_ISREG(db.lstat().st_mode):
         raise ValueError('Unsafe backup database path')
+    return db
+
+
+@contextmanager
+def backup_connection(folder, *, snapshot=False):
+    """Never create a source database or silently discard committed WAL pages."""
+    db = backup_path(folder)
     sidecars = {}
     for suffix in ('-wal', '-shm', '-journal'):
         try:
@@ -103,36 +108,33 @@ def message_size(fd, name):
         os.close(file_fd)
 
 
-def check_files(folder, filenames, excluded):
-    recorded = defaultdict(set)
-    inaccessible = missing = empty = untracked = scan_errors = 0
-    for (name,) in filenames:
-        if not isinstance(name, str) or '\0' in name or '\\' in name:
-            inaccessible += 1
-            continue
-        path = Path(name)
-        if (path.anchor or '..' in path.parts or path.suffix.lower() != '.eml'
-                or path.parts[0] in excluded):
-            inaccessible += 1
-            continue
-        recorded[path.parent].add(path.name)
+class PathIssues:
+    """Count all occurrences and keep a small, single-line sample for cron logs."""
 
-    for parent, names in recorded.items():
-        try:
-            with open_directory(folder, parent) as fd:
-                for name in names:
-                    try:
-                        if not message_size(fd, name):
-                            empty += 1
-                    except FileNotFoundError:
-                        missing += 1
-                    except OSError:
-                        inaccessible += 1
-        except FileNotFoundError:
-            missing += len(names)
-        except OSError:
-            inaccessible += len(names)
+    def __init__(self):
+        self.count = 0
+        self.paths = []
 
+    def add(self, path):
+        self.count += 1
+        if len(self.paths) < 5:
+            text = repr(str(path))
+            self.paths.append(text if len(text) <= 160 else text[:78] + '...' + text[-78:])
+
+    def report(self, label):
+        print(f'{label}: {self.count}')
+        for path in self.paths:
+            print(f'  {path}')
+        if self.count > len(self.paths):
+            print(f'  {self.count - len(self.paths)} more')
+
+
+def scan_folder(folder, excluded):
+    # Avoid walking an unrelated directory if the backup path is wrong.
+    backup_path(folder)
+    # Keep one entry per path. Files start as untracked until matched to a row.
+    indexed = defaultdict(dict)
+    scan_errors = PathIssues()
     directories = [Path('.')]
     while directories:
         parent = directories.pop()
@@ -143,20 +145,63 @@ def check_files(folder, filenames, excluded):
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         directories.append(parent / entry.name)
-                    elif (entry.name.lower().endswith('.eml')
-                          and entry.name not in recorded.get(parent, ())
-                          and entry.is_file(follow_symlinks=False)):
-                        untracked += 1
+                    elif entry.name.lower().endswith('.eml') and entry.is_file(follow_symlinks=False):
+                        indexed[parent][entry.name] = False
         except OSError:
-            scan_errors += 1
+            scan_errors.add(parent)
+    return indexed, scan_errors
+
+
+def check_files(folder, filenames, excluded, indexed, scan_errors):
+    inaccessible = PathIssues()
+    missing = PathIssues()
+    empty = PathIssues()
+    untracked = PathIssues()
+    for name in filenames:
+        if not isinstance(name, str) or '\0' in name or '\\' in name:
+            inaccessible.add(name)
+            continue
+        path = Path(name)
+        if (path.anchor or '..' in path.parts or path.suffix.lower() != '.eml'
+                or path.parts[0] in excluded):
+            inaccessible.add(name)
+            continue
+        indexed[path.parent][path.name] = True
+
+    for parent, entries in indexed.items():
+        names = []
+        for name, recorded in entries.items():
+            if recorded:
+                names.append(name)
+            else:
+                untracked.add(parent / name)
+        if not names:
+            continue
+        try:
+            with open_directory(folder, parent) as fd:
+                for name in names:
+                    try:
+                        if not message_size(fd, name):
+                            empty.add(parent / name)
+                    except FileNotFoundError:
+                        missing.add(parent / name)
+                    except OSError:
+                        inaccessible.add(parent / name)
+        except FileNotFoundError:
+            for name in names:
+                missing.add(parent / name)
+        except OSError:
+            for name in names:
+                inaccessible.add(parent / name)
 
     print('Current files (no content verification)')
-    print(f'Missing message files: {missing}')
-    print(f'Empty message files: {empty}')
-    print(f'Untracked message files: {untracked}')
-    print(f'Inaccessible or unsafe message files: {inaccessible}')
-    print(f'Directory scan errors: {scan_errors}')
-    return bool(missing or empty or untracked), bool(inaccessible or scan_errors)
+    missing.report('Missing message files')
+    empty.report('Empty message files')
+    untracked.report('Untracked message files')
+    inaccessible.report('Inaccessible or unsafe message files')
+    scan_errors.report('Directory scan errors')
+    problems = bool(missing.count or empty.count or untracked.count)
+    return problems, bool(inaccessible.count or scan_errors.count)
 
 
 def snapshot_name():

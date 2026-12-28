@@ -174,22 +174,18 @@ GYB keeps 14 snapshots by default. Set `--snapshot-keep`
 to a positive integer. Pruning follows a successful snapshot. Snapshots
 exclude message files. GYB never restores the database automatically.
 
-For a daily cron job, run the actions in sequence from one script.
-After a successful backup, this runs the snapshot even if the check
-finds problems. A failed health check takes priority in the script's exit status.
+For a daily cron job, run the actions in sequence from one script. It takes a snapshot only if the backup and health check succeed, so older good snapshots are kept while there is a problem to fix.
 
 ```sh
 #!/bin/sh
 gyb="$HOME/bin/gyb/gyb"
 folder="$HOME/Mail"
-"$gyb" --action backup --email user@example.com --local-folder "$folder" || exit $?
-health=0
-"$gyb" --action health-report --local-folder "$folder" || health=$?
-snapshot=0
-"$gyb" --action snapshot-db --local-folder "$folder" || snapshot=$?
-[ "$health" -eq 0 ] || exit "$health"
-exit "$snapshot"
+"$gyb" --action backup --email user@example.com --local-folder "$folder" &&
+"$gyb" --action health-report --local-folder "$folder" &&
+"$gyb" --action snapshot-db --local-folder "$folder"
 ```
+
+If a problem cannot be fixed, run `snapshot-db` by hand after reviewing it.
 
 ## Compare existing mail with Gmail
 

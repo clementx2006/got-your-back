@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.97+cx.5 (unreleased)
+
+- Review pending repairs and compare message contents offline with `repair-review`.
+- Approve eligible staged repairs with `repair-local --repair-all` or preview either selection with `--dry-run`.
+- Report conflicts, quarantine paths and recovery steps when a replacement cannot be recorded.
+
 ## 1.97+cx.4 (unreleased)
 
 - Add optional `--verify-online` and `--verify-limit` to backup. Check known

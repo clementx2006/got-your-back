@@ -24,7 +24,7 @@ global __name__, __author__, __email__, __version__, __license__
 __program_name__ = 'Got Your Back: Gmail Backup'
 __author__ = 'Jay Lee'
 __email__ = 'jay0lee@gmail.com'
-__version__ = '1.97+cx.4'
+__version__ = '1.97+cx.5'
 __license__ = 'Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)'
 FORK_REPOSITORY = 'clementx2006/got-your-back'
 __website__ = f'https://github.com/{FORK_REPOSITORY}'
@@ -90,7 +90,10 @@ from collections import deque
 from contextlib import closing
 from pathlib import Path
 from contextvars import ContextVar
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from typing import Optional
+from gyb_review import compare_mime, brief
 
 # Force use of our limited CA file
 if getattr(sys, 'frozen', False):
@@ -170,7 +173,7 @@ def SetupOptionParser(argv):
   parser.add_argument('--email',
     dest='email',
     help='Full email address of user or group to act against')
-  action_choices = ['backup','backup-chat', 'verify-local', 'repair-local', 'integrity-report',
+  action_choices = ['backup','backup-chat', 'verify-local', 'repair-local', 'repair-review', 'integrity-report',
     'restore', 'restore-group', 'restore-mbox',
     'count', 'purge', 'purge-labels', 'print-labels', 'estimate', 'quota', 'reindex', 'revoke',
     'split-mbox', 'create-project', 'delete-projects', 'check-service-account', 'create-label']
@@ -186,7 +189,7 @@ def SetupOptionParser(argv):
 scope operation against')
   parser.add_argument('--local-folder',
     dest='local_folder',
-    help='Required for verify-local, repair-local and integrity-report. Optional on backup, restore and estimate. \
+    help='Required for verify-local, repair-local, repair-review and integrity-report. Optional on backup, restore and estimate. \
 Default is GYB-GMail-Backup-<email>',
     default='XXXuse-email-addressXXX')
   parser.add_argument('--label-restored',
@@ -258,8 +261,13 @@ where last restore left off.')
     help='On backup, check existing hashes locally and compare eligible messages with Gmail.')
   parser.add_argument('--verify-limit', type=int, metavar='N',
     help='Limit existing messages selected for raw Gmail comparisons with --verify-online.')
-  parser.add_argument('--repair-message', action='append', metavar='ID',
-    help='Approve one pending repair by Gmail message ID. Repeat to select more.')
+  selection = parser.add_mutually_exclusive_group()
+  selection.add_argument('--repair-message', action='append', metavar='ID',
+    help='Review or approve a staged repair by Gmail message ID. Repeat to select more.')
+  selection.add_argument('--repair-all', action='store_true',
+    help='Approve all eligible staged repairs in this backup with repair-local.')
+  parser.add_argument('--dry-run', action='store_true',
+    help='Preview repair-local decisions without writing anything.')
   parser.add_argument('--debug',
     action='store_true',
     dest='debug',
@@ -325,17 +333,22 @@ where last restore left off.')
   parsed = parser.parse_args(argv)
   if not MIN_GMAIL_QUOTA <= parsed.quota_per_minute <= MAX_GMAIL_QUOTA:
     parser.error('--quota-per-minute must be between 60 and 6000')
-  if parsed.action in ('verify-local', 'repair-local', 'integrity-report') and \
+  if parsed.action in ('verify-local', 'repair-local', 'repair-review', 'integrity-report') and \
       parsed.local_folder in ('', 'XXXuse-email-addressXXX'):
     parser.error(f'{parsed.action} requires --local-folder')
   if parsed.verify_online and parsed.action != 'backup':
     parser.error('--verify-online requires backup')
   if parsed.verify_limit is not None and (not parsed.verify_online or parsed.verify_limit < 0):
     parser.error('--verify-limit requires --verify-online and a nonnegative integer')
-  if parsed.action == 'repair-local' and not parsed.repair_message:
-    parser.error('repair-local requires at least one --repair-message ID')
-  if parsed.repair_message and parsed.action != 'repair-local':
-    parser.error('--repair-message requires repair-local')
+  if parsed.action == 'repair-local' and not (parsed.repair_message or parsed.repair_all):
+    parser.error('repair-local requires --repair-message ID or --repair-all')
+  if parsed.repair_message and parsed.action not in ('repair-local', 'repair-review'):
+    parser.error('--repair-message requires repair-local or repair-review')
+  if (parsed.repair_all or parsed.dry_run) and parsed.action != 'repair-local':
+    parser.error('--repair-all and --dry-run require repair-local')
+  # argparse normally accepts unambiguous prefixes, even for bulk approval.
+  if parsed.repair_all and '--repair-all' not in argv:
+    parser.error('spell out --repair-all to approve bulk repair')
   return parsed
 
 # from:
@@ -2375,74 +2388,305 @@ def file_identity(path):
   return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def install_repair(conn, folder, uid):
-  rows = pending_rows(conn, uid)
-  if not rows:
-    raise ValueError('No pending repair')
-  if len(rows) != 1 or rows[0]['conflict']:
-    raise ValueError('Unresolved reference conflict')
-  row = rows[0]
+JOURNAL_GUIDANCE = ('Stop all backup jobs and preserve the database and its sidecar files. '
+                    'Do not delete any logs or journals. On a writable local backup, run '
+                    'verify-local to let SQLite recover, then retry. This updates verification scores.')
+
+
+def repair_connection(folder, readonly):
+  db = folder / 'msg-db.sqlite'
+  if db.is_symlink() or not db.is_file():
+    sys.exit('Missing or unsafe backup database path')
+  mode = 'ro' if readonly else 'rw'
+  if readonly:
+    # Even mode=ro can create -wal and -shm for a WAL-mode database. Use
+    # immutable only for an idle WAL database with no log to replay.
+    try:
+      with db.open('rb') as source:
+        wal_mode = source.read(20)[18:20] == b'\x02\x02'
+      if wal_mode:
+        try:
+          if Path(str(db) + '-wal').lstat().st_size:
+            sys.exit('Cannot review safely with a nonempty SQLite WAL. ' + JOURNAL_GUIDANCE)
+        except FileNotFoundError:
+          pass
+        mode += '&immutable=1'
+    except OSError as exc:
+      sys.exit(f'Cannot read backup database: {exc}')
+  return closing(sqlite3.connect(db.as_uri() + '?mode=' + mode, uri=True))
+
+
+def repair_candidates(conn):
+  """Keep one proposal per Gmail ID. None marks a conflict or multiple versions."""
+  by_uid = {}
+  for row in pending_rows(conn):
+    uid = row['uid']
+    by_uid[uid] = None if uid in by_uid or row['conflict'] else row
+  return by_uid
+
+
+@dataclass
+class RepairFile:
+  path: Path
+  size: int
+  digest: str
+  identity: tuple
+
+  def matches_download(self, row):
+    return self.size > 0 and (self.size, self.digest) == (row['gmail_size'], row['gmail_sha256'])
+
+
+def inspect_repair_file(folder, name, pending_num=None):
+  if pending_num is not None and not isinstance(pending_num, int):
+    raise ValueError('Invalid pending message number')
+  path, size = backup_file(folder, name, pending_num)
+  if size is None:
+    raise ValueError('Not a regular file')
+  before = file_identity(path)
+  digest = file_sha256(path, size)
+  if file_identity(path) != before:
+    raise ValueError('File changed during inspection')
+  return RepairFile(path, size, digest, before)
+
+
+@dataclass
+class RepairCheck:
+  original: Optional[RepairFile]
+  staged: Optional[RepairFile]
+  evidence_valid: bool
+  reasons: list
+
+
+def check_repair(conn, folder, row):
+  """Inspect both files even if one fails, so review can explain the decision."""
   num = row['message_num']
   evidence = conn.execute('''SELECT message_num, message_filename, gmail_sha256, original_size,
                                     gmail_size_estimate
                              FROM uids JOIN messages USING (message_num)
                              JOIN message_integrity USING (message_num) WHERE uid=?''',
-                          (uid,)).fetchone()
+                          (row['uid'],)).fetchone()
   snapshot = (num, row['message_filename'], row['reference_sha256'], row['reference_size'],
               row['reference_estimate'])
-  if evidence != snapshot or row['gmail_size'] != row['reference_size']:
-    raise ValueError('Message or Gmail evidence changed since staging')
-  pending = checked_pending(folder, row)
-  original, size = backup_file(folder, row['message_filename'])
-  before = file_identity(original)
-  if not size or file_sha256(original, size) != row['local_sha256']:
-    raise ValueError('Original changed since staging')
+  reasons = []
+  if evidence != snapshot:
+    reasons.append('Message or Gmail evidence changed since staging')
+  if not row['conflict'] and row['gmail_size'] != row['reference_size']:
+    reasons.append('Gmail size differs from the recorded reference')
+
+  original = staged = None
+  try:
+    original = inspect_repair_file(folder, row['message_filename'])
+    if not original.size or original.digest != row['local_sha256']:
+      reasons.append('Original changed since staging' if row['local_sha256']
+                     else 'No original hash at staging')
+  except (OSError, ValueError, RuntimeError) as exc:
+    reasons.append(f'Original unavailable: {exc}')
+  if not row['pending_filename']:
+    reasons.append('No staged file')
+  else:
+    try:
+      staged = inspect_repair_file(folder, row['pending_filename'], num)
+      if not staged.matches_download(row):
+        reasons.append('Pending file differs from Gmail evidence')
+    except (OSError, ValueError, RuntimeError) as exc:
+      reasons.append(f'Pending file unavailable: {exc}')
+
+  # Test directory access without creating any files, even in a preview.
+  if original and not os.access(original.path.parent, os.W_OK | os.X_OK):
+    reasons.append(f'Message directory is not writable: {original.path.parent}')
+  quarantine = folder / QUARANTINE_DIR
+  try:
+    if not stat.S_ISDIR(quarantine.lstat().st_mode):
+      reasons.append('Unsafe quarantine directory')
+    elif not os.access(quarantine, os.W_OK | os.X_OK):
+      reasons.append(f'Quarantine directory is not writable: {quarantine}')
+  except FileNotFoundError:
+    if not os.access(folder, os.W_OK | os.X_OK):
+      reasons.append(f'Cannot create quarantine. Backup directory is not writable: {folder}')
+  except OSError as exc:
+    reasons.append(f'Cannot inspect quarantine: {exc}')
+  return RepairCheck(original, staged, evidence == snapshot, reasons)
+
+
+def review_detail(conn, folder, row, conflict):
+  check = check_repair(conn, folder, row)
+  print(f"Gmail ID {brief(row['uid'])} (message {row['message_num']})")
+  for label, name, info in [('Original', row['message_filename'], check.original),
+                            ('Staged', row['pending_filename'], check.staged)]:
+    print(f"  {label}: {brief(name, 512) if name else 'none'}")
+    if info:
+      print(f'    {info.size} bytes, SHA-256 {info.digest}')
+  if not check.staged or not check.staged.matches_download(row):
+    print(f"  Expected download: {row['gmail_size']} bytes, SHA-256 {brief(row['gmail_sha256'])}")
+  else:
+    print('  Staged size and SHA-256 match the recorded Gmail download')
+  if row['conflict']:
+    print(f"  Historical Gmail SHA-256: {brief(row['reference_sha256'])}")
+  print('  Recorded Gmail evidence:', 'unchanged' if check.evidence_valid else 'changed or missing')
+  changed = 'unknown'
+  if check.original and row['local_sha256']:
+    changed = 'yes' if check.original.digest != row['local_sha256'] else 'no'
+  print('  Original changed since staging:', changed)
+  if changed != 'no' and row['local_sha256']:
+    print(f"  Original SHA-256 at staging: {brief(row['local_sha256'])}")
+  if conflict:
+    check.reasons.insert(0, 'Unresolved reference conflict')
+  if check.reasons:
+    print('  Refused:', '. '.join(brief(reason) for reason in check.reasons))
+  else:
+    print('  Eligible: original and staged files match their recorded evidence')
+  compare_mime(check.original, check.staged)
+
+
+def repair_review(folder, selected):
+  folder = Path(folder).resolve()
+  with repair_connection(folder, readonly=True) as conn:
+    if not conn.in_transaction:
+      conn.execute('BEGIN')
+    check_integrity_version(conn)
+    if not selected:
+      by_uid = repair_candidates(conn)
+      conflicts = sum(row is None for row in by_uid.values())
+      print(f'Pending repairs: {len(by_uid) - conflicts}\nConflicts: {conflicts}')
+      for uid, row in islice(by_uid.items(), 50):
+        print(f"{'Conflict' if row is None else 'Pending'}: Gmail ID {brief(uid)}")
+      if len(by_uid) > 50:
+        print(f'{len(by_uid) - 50} more. See integrity-report for the full list.')
+      if by_uid:
+        print('Use --repair-message ID to check files and compare contents.')
+      return
+    missing = False
+    for uid in dict.fromkeys(selected):
+      rows = pending_rows(conn, uid)
+      if not rows:
+        print(f'Gmail ID {brief(uid)}: No pending repair')
+        missing = True
+      for row in rows[:5]:
+        review_detail(conn, folder, row, len(rows) > 1 or row['conflict'])
+      if len(rows) > 5:
+        print(f'{len(rows) - 5} additional versions omitted. See integrity-report.')
+    if missing:
+      sys.exit(1)
+
+
+@dataclass
+class RepairProgress:
+  # These filesystem changes survive a transaction rollback, even at COMMIT.
+  saved: Optional[Path] = None
+  replaced: bool = False
+
+
+def install_repair(conn, folder, row, check, progress):
+  """Install only after validation within the same write transaction."""
+  uid, num = row['uid'], row['message_num']
+  pending = check.staged.path
+  original, size, before = check.original.path, check.original.size, check.original.identity
 
   # Copy both sources. Until commit, even interruption after replace leaves
   # the old bytes in quarantine and the verified download in its staged file.
   quarantine = repair_directory(folder, QUARANTINE_DIR)
   temp = verified_temp(original.parent, pending, row['gmail_size'], row['gmail_sha256'])
   try:
-    saved = verified_temp(quarantine, original, size, row['local_sha256'], f'{num}-')
+    progress.saved = verified_temp(quarantine, original, size, row['local_sha256'], f'{num}-')
     sync_directory(quarantine)
     sync_directory(folder)
     if original.resolve() != original or file_identity(original) != before:
       raise ValueError('Original changed during repair')
     os.replace(temp, original)
+    progress.replaced = True
     sync_directory(original.parent)
   finally:
     if temp.exists():
       temp.unlink()
   if file_sha256(original, row['gmail_size']) != row['gmail_sha256']:
-    raise OSError(f'Installed file verification failed. Original saved in {saved}')
+    raise OSError('Installed file verification failed')
   record_confidence(conn, num, 3)
   conn.execute('DELETE FROM pending_repairs WHERE message_num=? AND uid=?', (num, uid))
-  return pending, saved
+  return pending
 
 
-def repair_local(folder, selected):
+def report_repair_failure(uid, exc, progress, dry_run):
+  if progress.replaced:
+    print(f'Repair {brief(uid)}: file was replaced but the repair was not recorded. '
+          f'{brief(exc, 600)}', file=sys.stderr)
+  else:
+    action = 'Would refuse' if dry_run else 'Cannot repair'
+    print(f'{action} {brief(uid)}: {brief(exc, 600)}', file=sys.stderr)
+  if progress.saved:
+    print(f'Original saved in {progress.saved}', file=sys.stderr)
+  if progress.replaced:
+    print('Keep the staged and quarantine copies. Run backup --verify-online '
+          'with this message in scope to verify the installed file and clear the pending '
+          'repair if it matches. Offline repair refuses changed originals.', file=sys.stderr)
+
+
+def repair_local(folder, selected, repair_all=False, dry_run=False):
   folder = Path(folder).resolve()
-  db = folder / 'msg-db.sqlite'
-  if db.is_symlink():
-    sys.exit('Unsafe backup database path')
-  failed = False
-  with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True)) as conn:
+  considered = eligible = completed = failed = conflicts = 0
+  with repair_connection(folder, readonly=dry_run) as conn:
     check_integrity_version(conn)
-    for uid in dict.fromkeys(selected):
-      try:
-        with conn:
-          if not conn.in_transaction:
-            conn.execute('BEGIN IMMEDIATE')
-          pending, saved = install_repair(conn, folder, uid)
-      except (OSError, ValueError, sqlite3.Error) as exc:
-        print(f'Cannot repair {uid}: {exc}', file=sys.stderr)
-        failed = True
-        continue
-      print(f'Repaired {uid}. Original saved in {saved}')
-      try:
-        pending.unlink()
-      except OSError as exc:
-        print(f'Could not remove staged copy {pending}: {exc}', file=sys.stderr)
+    candidates = repair_candidates(conn) if repair_all else dict.fromkeys(selected)
+    try:
+      for uid, proposal in candidates.items():
+        considered += 1
+        if repair_all and proposal is None:
+          print(f'Skipped {brief(uid)}: Unresolved reference conflict')
+          conflicts += 1
+          continue
+        progress = RepairProgress()
+        starting = True
+        try:
+          with conn:
+            # Re-read the proposal under the write lock for every installation.
+            if not conn.in_transaction:
+              conn.execute('BEGIN' if dry_run else 'BEGIN IMMEDIATE')
+            starting = False
+            rows = pending_rows(conn, uid)
+            if not rows:
+              raise ValueError('No pending repair')
+            if len(rows) > 1 or rows[0]['conflict']:
+              raise ValueError('Unresolved reference conflict')
+            row = rows[0]
+            if repair_all and row != proposal:
+              raise ValueError('Pending repair changed during this batch')
+            check = check_repair(conn, folder, row)
+            if check.reasons:
+              raise ValueError('. '.join(check.reasons))
+            eligible += 1
+            if dry_run:
+              print(f'Would repair {brief(uid)}: original and staged files match their recorded evidence')
+              continue
+            pending = install_repair(conn, folder, row, check, progress)
+        except KeyboardInterrupt:
+          if progress.saved:
+            print(f'Original saved in {progress.saved}. If the file was replaced, '
+                  'keep both copies and run backup --verify-online with this message in scope.',
+                  file=sys.stderr)
+          raise
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+          failed += 1
+          report_repair_failure(uid, exc, progress, dry_run)
+          if starting and getattr(exc, 'sqlite_errorname', '') in ('SQLITE_BUSY', 'SQLITE_LOCKED'):
+            print('Database locked. Stop other backup jobs and retry.', file=sys.stderr)
+            break
+          continue
+        completed += 1
+        print(f'Repaired {brief(uid)}. Original saved in {progress.saved}')
+        try:
+          pending.unlink()
+        except OSError as exc:
+          print(f'Could not remove staged copy {pending}: {exc}', file=sys.stderr)
+    except KeyboardInterrupt:
+      print('Interrupted. No changes made.' if dry_run else 'Interrupted. Check the current message before retrying.')
+      raise
+    finally:
+      if repair_all or dry_run:
+        print('Dry run (no changes)' if dry_run else 'Repair summary')
+        print(f'Candidates: {considered}  Eligible: {eligible}  Completed: {completed}  '
+              f'Refused or failed: {failed}  Skipped conflicts: {conflicts}')
+        if considered < len(candidates):
+          print(f'{len(candidates) - considered} unprocessed')
+        print(f'Quarantine directory for originals: {folder / QUARANTINE_DIR}')
   if failed:
     sys.exit(1)
 
@@ -3099,14 +3343,20 @@ def _run(parsed):
   if options.shortversion:
     sys.stdout.write(__version__)
     sys.exit(0)
-  if options.action in ('verify-local', 'repair-local', 'integrity-report'):
+  if options.action in ('verify-local', 'repair-local', 'repair-review', 'integrity-report'):
     try:
+      if options.action == 'repair-review':
+        return repair_review(options.local_folder, options.repair_message)
       if options.action == 'repair-local':
-        return repair_local(options.local_folder, options.repair_message)
+        return repair_local(options.local_folder, options.repair_message,
+                            options.repair_all, options.dry_run)
       if options.action == 'integrity-report':
         return integrity_report(options.local_folder)
       return verify_local(options.local_folder)
     except sqlite3.Error as exc:
+      if (options.action == 'repair-review' or options.dry_run) and \
+          getattr(exc, 'sqlite_errorname', '') == 'SQLITE_READONLY_ROLLBACK':
+        sys.exit('SQLite needs to recover a rollback journal. ' + JOURNAL_GUIDANCE)
       sys.exit(f'Cannot verify backup database: {exc}')
   doGYBCheckForUpdates(debug=options.debug)
   if options.version:

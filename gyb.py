@@ -24,7 +24,7 @@ global __name__, __author__, __email__, __version__, __license__
 __program_name__ = 'Got Your Back: Gmail Backup'
 __author__ = 'Jay Lee'
 __email__ = 'jay0lee@gmail.com'
-__version__ = '1.97+cx.5'
+__version__ = '1.97+cx.6'
 __license__ = 'Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)'
 FORK_REPOSITORY = 'clementx2006/got-your-back'
 __website__ = f'https://github.com/{FORK_REPOSITORY}'
@@ -94,6 +94,7 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Optional
 from gyb_review import compare_mime, brief
+import gyb_health
 
 # Force use of our limited CA file
 if getattr(sys, 'frozen', False):
@@ -166,6 +167,10 @@ google_auth_httplib2.Request.__call__ = _request_with_user_agent(
 google_auth_httplib2.AuthorizedHttp.request = _request_with_user_agent(
   google_auth_httplib2.AuthorizedHttp.request)
 
+OFFLINE_ACTIONS = ('verify-local', 'repair-local', 'repair-review', 'integrity-report',
+                   'health-report', 'snapshot-db')
+
+
 def SetupOptionParser(argv):
   tls_choices = ['TLSv1_2', 'TLSv1_3']
   tls_min_default = tls_choices[-1]
@@ -173,7 +178,7 @@ def SetupOptionParser(argv):
   parser.add_argument('--email',
     dest='email',
     help='Full email address of user or group to act against')
-  action_choices = ['backup','backup-chat', 'verify-local', 'repair-local', 'repair-review', 'integrity-report',
+  action_choices = ['backup','backup-chat', *OFFLINE_ACTIONS,
     'restore', 'restore-group', 'restore-mbox',
     'count', 'purge', 'purge-labels', 'print-labels', 'estimate', 'quota', 'reindex', 'revoke',
     'split-mbox', 'create-project', 'delete-projects', 'check-service-account', 'create-label']
@@ -189,9 +194,11 @@ def SetupOptionParser(argv):
 scope operation against')
   parser.add_argument('--local-folder',
     dest='local_folder',
-    help='Required for verify-local, repair-local, repair-review and integrity-report. Optional on backup, restore and estimate. \
-Default is GYB-GMail-Backup-<email>',
+    help='Required for ' + ', '.join(OFFLINE_ACTIONS) +
+         '. Default on backup, restore and estimate is GYB-GMail-Backup-<email>',
     default='XXXuse-email-addressXXX')
+  parser.add_argument('--snapshot-keep', type=int, metavar='N',
+    help='With snapshot-db, retain the latest N database snapshots (default 14, minimum 1).')
   parser.add_argument('--label-restored',
     action='append',
     dest='label_restored',
@@ -333,9 +340,13 @@ where last restore left off.')
   parsed = parser.parse_args(argv)
   if not MIN_GMAIL_QUOTA <= parsed.quota_per_minute <= MAX_GMAIL_QUOTA:
     parser.error('--quota-per-minute must be between 60 and 6000')
-  if parsed.action in ('verify-local', 'repair-local', 'repair-review', 'integrity-report') and \
+  if parsed.action in OFFLINE_ACTIONS and \
       parsed.local_folder in ('', 'XXXuse-email-addressXXX'):
     parser.error(f'{parsed.action} requires --local-folder')
+  if parsed.snapshot_keep is None:
+    parsed.snapshot_keep = 14
+  elif parsed.action != 'snapshot-db' or parsed.snapshot_keep < 1:
+    parser.error('--snapshot-keep requires snapshot-db and a positive integer')
   if parsed.verify_online and parsed.action != 'backup':
     parser.error('--verify-online requires backup')
   if parsed.verify_limit is not None and (not parsed.verify_online or parsed.verify_limit < 0):
@@ -2283,24 +2294,28 @@ def retire_recovered_copy(num, uid, digest):
       print(f"\n{uid} already recovered. Retained staged file {row['pending_filename']}")
 
 
+def report_confidence(conn):
+  total, = conn.execute('SELECT count(*) FROM messages').fetchone()
+  counts = {0: total}
+  if has_table(conn, 'message_integrity'):
+    counts = dict(conn.execute('''SELECT coalesce(confidence, 0), count(*)
+                                  FROM messages LEFT JOIN message_integrity USING (message_num)
+                                  GROUP BY coalesce(confidence, 0)'''))
+  print(f'Total messages: {total}')
+  for score in range(-1, 4):
+    count = counts.get(score, 0)
+    percent = 100 * count / total if total else 0
+    print(f'Confidence {score}: {count} ({percent:.2f}%)')
+
+
 def integrity_report(folder):
   db = Path(folder, 'msg-db.sqlite').absolute()
   with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
     if not conn.in_transaction:
       conn.execute('BEGIN')
     check_integrity_version(conn)
-    total, = conn.execute('SELECT count(*) FROM messages').fetchone()
-    counts = {0: total}
-    if has_table(conn, 'message_integrity'):
-      counts = dict(conn.execute('''SELECT coalesce(confidence, 0), count(*)
-                                    FROM messages LEFT JOIN message_integrity USING (message_num)
-                                    GROUP BY coalesce(confidence, 0)'''))
     print('Last recorded verification only. Current files have not been checked.')
-    print(f'Total messages: {total}')
-    for score in range(-1, 4):
-      count = counts.get(score, 0)
-      percent = 100 * count / total if total else 0
-      print(f'Confidence {score}: {count} ({percent:.2f}%)')
+    report_confidence(conn)
     rows = pending_rows(conn)
     conflicts = sum(row['conflict'] for row in rows)
     print(f'Pending repairs: {len(rows) - conflicts}\nConflicts: {conflicts}')
@@ -2423,6 +2438,38 @@ def repair_candidates(conn):
     uid = row['uid']
     by_uid[uid] = None if uid in by_uid or row['conflict'] else row
   return by_uid
+
+
+def health_report(folder):
+  try:
+    folder = Path(folder).absolute()
+    with gyb_health.backup_connection(folder) as conn:
+      gyb_health.check_database(conn, __db_schema_version__)
+      print('SQLite database: OK')
+      print('Last recorded confidence (historical)')
+      report_confidence(conn)
+      candidates = repair_candidates(conn)
+      conflicts = sum(row is None for row in candidates.values())
+      print(f'Pending repairs: {len(candidates) - conflicts}\nConflicts: {conflicts}')
+      problems, incomplete = gyb_health.check_files(
+          folder, conn.execute('SELECT message_filename FROM messages'),
+          {PENDING_DIR, QUARANTINE_DIR, gyb_health.SNAPSHOTS})
+  except (sqlite3.Error, OSError, ValueError, KeyboardInterrupt, MemoryError) as exc:
+    # Extended SQLite result codes have the primary result in the low byte.
+    code = getattr(exc, 'sqlite_errorcode', 0) & 255
+    if isinstance(exc, gyb_health.CorruptDatabase) or code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+      print(f'SQLite database: corrupt ({exc})')
+      print('Overall backup health: PROBLEMS')
+      sys.exit(1)
+    print(f'Health check incomplete: {str(exc) or type(exc).__name__}', file=sys.stderr)
+    incomplete = True
+  if incomplete:
+    print('Overall backup health: INCOMPLETE')
+    sys.exit(2)
+  if problems or candidates:
+    print('Overall backup health: PROBLEMS')
+    sys.exit(1)
+  print('Overall backup health: HEALTHY')
 
 
 @dataclass
@@ -3343,7 +3390,14 @@ def _run(parsed):
   if options.shortversion:
     sys.stdout.write(__version__)
     sys.exit(0)
-  if options.action in ('verify-local', 'repair-local', 'repair-review', 'integrity-report'):
+  if options.action == 'health-report':
+    return health_report(options.local_folder)
+  if options.action == 'snapshot-db':
+    try:
+      return gyb_health.snapshot_db(options.local_folder, options.snapshot_keep, __db_schema_version__)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+      sys.exit(f'snapshot-db failed: {exc}')
+  if options.action in OFFLINE_ACTIONS:
     try:
       if options.action == 'repair-review':
         return repair_review(options.local_folder, options.repair_message)

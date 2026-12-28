@@ -115,5 +115,5 @@ on one message leaves other messages eligible for processing.
 
 The backup stays at schema version 6. GYB uses `message_integrity` and
 adds `pending_repairs` only when needed. Older clients may ignore these
-tables and leave stale evidence or repair records. Use cx.5 for writes
+tables and leave stale evidence or repair records. Use cx.5 or later for writes
 while repairs are pending.

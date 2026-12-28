@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.97+cx.6 (unreleased)
+
+- Add offline `health-report` with separate exit codes for problems and incomplete checks.
+- Add `snapshot-db` with validated SQLite snapshots and configurable retention (14 by default).
+
 ## 1.97+cx.5 (unreleased)
 
 - Review pending repairs and compare message contents offline with `repair-review`.

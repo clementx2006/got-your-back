@@ -7,14 +7,13 @@ is an independently maintained fork of
 originally written by [Jay Lee](mailto:jay0lee@gmail.com).
 The [Apache License 2.0](LICENSE) and upstream copyright notices remain in place.
 
-This fork builds on upstream **1.97**. The current fork release candidate is
-**1.97+cx.5**, with planned tag **v1.97+cx.5**. See the [changelog](CHANGELOG.md)
-for backup integrity changes, validation history and
+This fork builds on upstream **1.97**. The current release candidate is
+**1.97+cx.6**. See the [changelog](CHANGELOG.md) for changes and
 [restore limitations](CHANGELOG.md#restore-reconciliation).
 
 ## macOS Apple Silicon only
 
-**1.97+cx.5 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
+**1.97+cx.6 supports macOS ARM64 only.** Intel Macs, Linux and Windows are
 outside this release. Use a native Terminal session on an Apple Silicon Mac.
 The installer needs Python 3.9 or later, `curl`, `tar` and `lipo` (Apple Command
 Line Tools). The installed app includes its own Python runtime.
@@ -28,14 +27,14 @@ Use this fork's installer with the fork's assets.
 
 Run these commands in zsh from the directory containing this fork's
 [`install-gyb.sh`](install-gyb.sh). After publication you can also download
-the script from the source tree at tag `v1.97+cx.5`.
+the script from the source tree at tag `v1.97+cx.6`.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.5
+zsh ./install-gyb.sh -v 1.97+cx.6
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
-The version should be `1.97+cx.5`. The installer verifies the archive against
+The version should be `1.97+cx.6`. The installer verifies the archive against
 its matching `.sha256` file before extracting it into a temporary directory.
 It checks for an ARM64 executable and runs `--short-version` in staging and
 again at the final path. A missing, malformed or incorrect checksum stops
@@ -57,7 +56,7 @@ Google setup or prompts for credentials.
 
 Stop running GYB jobs first. Use the same installation parent as before.
 For the default location, the following command installs the latest stable
-fork release. Add `-v 1.97+cx.5` to request this specific version.
+fork release. Add `-v 1.97+cx.6` to request this specific version.
 
 ```sh
 zsh ./install-gyb.sh -l
@@ -68,7 +67,7 @@ For a custom location, `-d` takes the **parent** of the `gyb/` folder. Quote
 paths containing spaces. This example upgrades `~/My Tools/gyb/gyb`.
 
 ```sh
-zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.5
+zsh ./install-gyb.sh -l -d "$HOME/My Tools" -v 1.97+cx.6
 "$HOME/My Tools/gyb/gyb" --short-version
 ```
 
@@ -90,8 +89,8 @@ retrying.
 Download these two files from the same fork release into one folder, keeping
 their names unchanged.
 
-- `gyb-1.97+cx.5-macos-aarch64.tar.xz`
-- `gyb-1.97+cx.5-macos-aarch64.tar.xz.sha256`
+- `gyb-1.97+cx.6-macos-aarch64.tar.xz`
+- `gyb-1.97+cx.6-macos-aarch64.tar.xz.sha256`
 
 To install the downloaded archive offline, run this from the directory
 containing the installer. It uses the adjacent checksum file and the same
@@ -99,7 +98,7 @@ staging and rollback checks as an online install. You can also use this
 command with a locally built archive.
 
 ```sh
-zsh ./install-gyb.sh -v 1.97+cx.5 --archive "$HOME/Downloads/gyb-1.97+cx.5-macos-aarch64.tar.xz"
+zsh ./install-gyb.sh -v 1.97+cx.6 --archive "$HOME/Downloads/gyb-1.97+cx.6-macos-aarch64.tar.xz"
 "$HOME/bin/gyb/gyb" --short-version
 ```
 
@@ -107,7 +106,7 @@ For a manual **fresh install without the script**, run `shasum -a 256` on
 the archive and compare the full digest and filename to the single entry in
 the checksum file. Stop if either differs or the checksum file is absent
 or malformed. Extract the verified archive into an empty folder, run
-`./gyb/gyb --short-version` there and confirm `1.97+cx.5`. Move the entire
+`./gyb/gyb --short-version` there and confirm `1.97+cx.6`. Move the entire
 `gyb/` folder, including `lib/`, into an unused destination and verify the
 version again. Use the installer for upgrades to avoid overwriting user data.
 
@@ -148,6 +147,45 @@ check for score 2. `--fast-incremental` skips label refresh.
 Synthetic chats and legacy files without Gmail evidence can reach only 1.
 Verification trusts the database and never creates a reference from local bytes.
 Normal backup still recovers missing or empty files and skips nonempty files.
+
+## Check backup health and save database snapshots
+
+Run both actions on an idle local backup. Changes during a scan can make
+the report inconsistent. Both work offline without Gmail credentials and
+require `--local-folder` with an existing `msg-db.sqlite`.
+
+`health-report` checks SQLite and counts missing, empty and untracked
+`.eml` files, pending repairs and conflicts. It lists up to five paths per
+file issue. It reads no message contents and changes no scores.
+
+Confidence `-1` means the message failed its last recorded verification.
+Run `verify-local` to recheck messages and update scores. Scores 0–2
+alone do not indicate a problem.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | No problems detected. |
+| 1 | Recorded verification failures (`-1`), database corruption, file problems, pending repairs or conflicts. |
+| 2 | Check incomplete, even if problems were found. Examples include inaccessible files, a missing database or a nonempty SQLite write-ahead log. |
+
+`snapshot-db` saves a private, validated copy of the database in
+`db-snapshots/`. The filesystem must support hard links.
+GYB keeps 14 snapshots by default. Set `--snapshot-keep`
+to a positive integer. Pruning follows a successful snapshot. Snapshots
+exclude message files. GYB never restores the database automatically.
+
+For a daily cron job, run the actions in sequence from one script. It takes a snapshot only if the backup and health check succeed, so older good snapshots are kept while there is a problem to fix.
+
+```sh
+#!/bin/sh
+gyb="$HOME/bin/gyb/gyb"
+folder="$HOME/Mail"
+"$gyb" --action backup --email user@example.com --local-folder "$folder" &&
+"$gyb" --action health-report --local-folder "$folder" &&
+"$gyb" --action snapshot-db --local-folder "$folder"
+```
+
+If a problem cannot be fixed, run `snapshot-db` by hand after reviewing it.
 
 ## Compare existing mail with Gmail
 
@@ -312,7 +350,7 @@ Detailed restore completion statistics are not included in cx.2.
 
 - Append the [PEP 440 local version](https://packaging.python.org/en/latest/specifications/version-specifiers/#local-version-identifiers)
   `+cx.N` to the upstream base. Increment the revision within that base
-  (`1.97+cx.4`, `1.97+cx.5`, …). Restart at `+cx.1` on a new base, e.g. `1.98+cx.1`.
+  (`1.97+cx.5`, `1.97+cx.6`, …). Restart at `+cx.1` on a new base, e.g. `1.98+cx.1`.
   Prefix the application version with `v` for the GitHub tag only.
 - Weekly checks select the highest stable fork version among the first 100
   releases returned by the fork API. They ignore drafts, prereleases, plain
@@ -370,7 +408,7 @@ test "$(lipo -archs "$app/gyb")" = arm64
 codesign --verify --strict "$app/gyb"
 "$app/gyb" --help >/dev/null
 version=$("$app/gyb" --short-version)
-test "$version" = "1.97+cx.5"
+test "$version" = "1.97+cx.6"
 test "$version" = "$(.venv/bin/python gyb.py --short-version)"
 ```
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.97+cx.5 (unreleased)
+
+- Add offline `repair-review` for pending IDs, conflicts and bounded MIME
+  comparisons with `--repair-message ID`.
+- Add explicit `repair-local --repair-all` for eligible staged repairs.
+  Skip conflicts and preserve each original separately in quarantine.
+- Preview either selection with `--dry-run`. Bulk runs and previews report
+  outcomes per message and summarize refusals, failures and skipped conflicts.
+
 ## 1.97+cx.4 (unreleased)
 
 - Add optional `--verify-online` and `--verify-limit` to backup. Check known

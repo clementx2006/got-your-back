@@ -1,5 +1,6 @@
 """Synthetic backup, comparison and offline repair through the CLI."""
 import base64
+from email.message import EmailMessage
 import hashlib
 import io
 from itertools import count
@@ -97,6 +98,7 @@ class OnlineTests(unittest.TestCase):
         with patch.object(gyb, 'doGYBCheckForUpdates', side_effect=AssertionError), \
                 patch.object(gyb, 'buildGAPIServiceObject', side_effect=AssertionError), \
                 patch('sys.stdout', new_callable=io.StringIO) as output:
+            self.output = output
             gyb.main(['--action', action, '--local-folder', str(self.folder), *args])
             return output.getvalue()
 
@@ -507,6 +509,307 @@ class OnlineTests(unittest.TestCase):
         self.assertEqual(self.evidence(), (sha(b'new'), 3, -1))
         self.assertEqual(pending.read_bytes(), b'new')
         self.assertEqual(next((self.folder / 'quarantine').iterdir()).read_bytes(), b'old')
+
+    def snapshot(self):
+        return {p.relative_to(self.folder): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in self.folder.rglob('*')}
+
+    def test_bulk_requires_explicit_exclusive_selection(self):
+        for args in [('repair-local', '--repair-a'), ('repair-local', '--dry-run'),
+                     ('repair-local', '--repair-message', 'a', '--repair-all'),
+                     ('repair-review', '--repair-all'), ('repair-review', '--dry-run'),
+                     ('integrity-report', '--repair-all'), ('backup', '--dry-run')]:
+            with self.subTest(args=args), self.assertRaises(SystemExit) as failure:
+                self.offline(*args)
+            self.assertEqual(failure.exception.code, 2)
+        with self.assertRaises(SystemExit):
+            gyb.SetupOptionParser(['--action', 'repair-review'])
+
+    def test_bulk_preserves_each_original_and_ignores_unstaged_failures(self):
+        paths = [self.message(uid, local=uid.encode(), remote=uid.upper().encode())
+                 for uid in ('first', 'second', 'third')]
+        self.backup('--verify-online')
+        unstaged = self.message('unstaged', score=-1)
+        pending = [self.staged(uid) for uid in self.mail if uid != 'unstaged']
+        report = self.offline('repair-local', '--repair-all')
+        self.assertIn('Candidates: 3  Eligible: 3  Completed: 3  Refused or failed: 0', report)
+        self.assertEqual([p.read_bytes() for p in paths], [b'FIRST', b'SECOND', b'THIRD'])
+        self.assertFalse(any(p.exists() for p in pending))
+        directory = self.folder / 'quarantine'
+        self.assertIn(str(directory), report)
+        self.assertCountEqual([p.read_bytes() for p in directory.iterdir()],
+                              [b'first', b'second', b'third'])
+        self.assertEqual(unstaged.read_bytes(), b'old')
+        self.assertEqual(self.evidence('unstaged')[2], -1)
+        self.assertIn('Candidates: 0', self.offline('repair-local', '--repair-all'))
+
+    def test_bulk_conflicts_are_skipped_once_per_id(self):
+        original, pending = self.stage()
+        pending.unlink()
+        self.mail['a'] = b'changed'
+        good = self.message('good')
+        self.message('conflict', reference=b'prior')
+        self.backup('--verify-online')
+        pending.write_bytes(b'new')
+        history = self.db.execute("SELECT * FROM pending_repairs WHERE uid!='good'").fetchall()
+        self.assertEqual(len(history), 3)
+        overview = self.offline('repair-review')
+        self.assertIn('Pending repairs: 1\nConflicts: 2', overview)
+        detail = self.offline('repair-review', '--repair-message', 'a')
+        self.assertEqual(detail.count('Refused: Unresolved reference conflict'), 2)
+        for args in [('--dry-run',), ()]:
+            report = self.offline('repair-local', '--repair-all', *args)
+            self.assertIn('Candidates: 3  Eligible: 1', report)
+            self.assertIn('Refused or failed: 0  Skipped conflicts: 2', report)
+        self.assertEqual(original.read_bytes(), b'old')
+        self.assertEqual(good.read_bytes(), b'new')
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertEqual(self.db.execute('SELECT * FROM pending_repairs').fetchall(), history)
+        self.assertEqual(self.evidence('conflict')[0], sha(b'prior'))
+        with self.assertRaises(SystemExit) as failure:
+            self.offline('repair-local', '--dry-run', '--repair-message', 'a')
+        self.assertEqual(failure.exception.code, 1)
+        self.assertIn('Would refuse a: Unresolved reference conflict', self.stderr.getvalue())
+
+    def test_bulk_dry_run_and_execution_refuse_stale_proposals(self):
+        paths = [self.message(uid) for uid in ('tampered', 'missing', 'changed', 'stale', 'ok')]
+        self.backup('--verify-online')
+        self.staged('tampered').write_bytes(b'bad')
+        self.staged('missing').unlink()
+        paths[2].write_bytes(b'edit')
+        self.db.execute('UPDATE message_integrity SET gmail_size_estimate=1000 WHERE message_num=4')
+        self.db.commit()
+        snapshot = self.snapshot()
+        for args in [('--dry-run',), ()]:
+            with self.assertRaises(SystemExit) as failure:
+                self.offline('repair-local', '--repair-all', *args)
+            self.assertEqual(failure.exception.code, 1)
+            report = self.output.getvalue()
+            self.assertIn('Candidates: 5  Eligible: 1', report)
+            self.assertIn('Refused or failed: 4  Skipped conflicts: 0', report)
+            for reason in ('tampered: Pending file differs', 'missing: Pending file unavailable',
+                           'changed: Original changed', 'stale: Message or Gmail evidence changed'):
+                self.assertIn(reason, self.stderr.getvalue())
+            if args:
+                self.assertEqual(self.snapshot(), snapshot)
+                self.assertIn('Would repair ok', report)
+                self.assertIn('Completed: 0', report)
+            self.stderr.truncate(0)
+            self.stderr.seek(0)
+        self.assertIn('Completed: 1', report)
+        self.assertEqual([p.read_bytes() for p in paths], [b'old', b'old', b'edit', b'old', b'new'])
+        self.assertEqual(self.staged('tampered').read_bytes(), b'bad')
+        self.assertEqual(self.db.execute('SELECT count(*) FROM pending_repairs').fetchone(), (4,))
+
+    def test_bulk_failed_replace_does_not_stop_later_repairs(self):
+        paths = [self.message(uid, local=uid.encode()) for uid in ('a', 'b', 'c')]
+        self.backup('--verify-online')
+        replace = os.replace
+
+        def fail_second(source, destination):
+            if destination == paths[1]:
+                raise OSError('disk full')
+            replace(source, destination)
+
+        with patch.object(gyb.os, 'replace', fail_second), self.assertRaises(SystemExit) as failure:
+            self.offline('repair-local', '--repair-all')
+        self.assertEqual(failure.exception.code, 1)
+        self.assertIn('Eligible: 3  Completed: 2  Refused or failed: 1', self.output.getvalue())
+        self.assertIn('Cannot repair b: disk full', self.stderr.getvalue())
+        self.assertCountEqual([p.read_bytes() for p in (self.folder / 'quarantine').iterdir()],
+                              [b'a', b'b', b'c'])
+        self.assertEqual([p.read_bytes() for p in paths], [b'new', b'b', b'new'])
+        self.assertEqual([self.evidence(uid)[2] for uid in 'abc'], [3, -1, 3])
+        self.assertEqual(self.staged('b').read_bytes(), b'new')
+        self.assertFalse(list(self.folder.glob('.gyb-*')))
+
+    def test_bulk_rechecks_the_proposal_before_each_install(self):
+        first = self.message('a')
+        second = self.message('b')
+        self.backup('--verify-online')
+        # Simulate another proposal replacing the second one after selection.
+        original_candidates = gyb.repair_candidates
+
+        def restage(conn):
+            batch = original_candidates(conn)
+            staged = self.staged('b')
+            copy = staged.with_name('2-new.pending')
+            copy.write_bytes(staged.read_bytes())
+            self.db.execute("UPDATE pending_repairs SET pending_filename=? WHERE uid='b'",
+                            (str(copy.relative_to(self.folder)),))
+            self.db.commit()
+            return batch
+
+        with patch.object(gyb, 'repair_candidates', restage), self.assertRaises(SystemExit):
+            self.offline('repair-local', '--repair-all')
+        self.assertIn('Pending repair changed during this batch', self.stderr.getvalue())
+        self.assertEqual(first.read_bytes(), b'new')
+        self.assertEqual(second.read_bytes(), b'old')
+        self.assertEqual(self.staged('b').read_bytes(), b'new')
+
+    def test_preview_requires_exact_size_even_with_valid_hash(self):
+        self.stage()
+        self.db.execute('UPDATE pending_repairs SET gmail_size=4, reference_size=4')
+        self.db.execute('UPDATE message_integrity SET original_size=4')
+        self.db.commit()
+        with self.assertRaises(SystemExit):
+            self.offline('repair-local', '--repair-all', '--dry-run')
+        self.assertIn('Pending file differs from Gmail evidence', self.stderr.getvalue())
+        self.refuse()
+
+    def test_selected_preview_is_read_only_and_cannot_authorize_later_changes(self):
+        self.message('a')
+        self.message('b')
+        self.backup('--verify-online')
+        before = self.snapshot()
+        report = self.offline('repair-local', '--repair-message', 'a', '--dry-run',
+                              '--repair-message', 'a')
+        self.assertEqual(report.count('Would repair'), 1)
+        self.assertIn('Would repair a', report)
+        self.assertIn('Candidates: 1  Eligible: 1  Completed: 0', report)
+        self.assertEqual(self.snapshot(), before)
+        self.staged().write_bytes(b'bad')
+        self.refuse()
+        self.assertFalse((self.folder / 'quarantine').exists())
+
+    def test_review_and_preview_refuse_unsafe_quarantine_and_staged_symlink(self):
+        original, pending = self.stage()
+        (self.folder / 'quarantine').symlink_to(self.folder, target_is_directory=True)
+        for reason in ('Unsafe quarantine', 'Unsafe symlink'):
+            before = self.snapshot()
+            report = self.offline('repair-review', '--repair-message', 'a')
+            self.assertIn('Refused:', report)
+            self.assertIn(reason, report)
+            with self.assertRaises(SystemExit):
+                self.offline('repair-local', '--repair-all', '--dry-run')
+            self.assertIn(reason, self.stderr.getvalue())
+            self.assertEqual(self.snapshot(), before)
+            pending.unlink()
+            pending.symlink_to(original)
+
+    def test_review_shows_current_files_and_stale_evidence_without_writes(self):
+        original, pending = self.stage()
+        original.write_bytes(b'edited')
+        pending.write_bytes(b'bad')
+        self.db.execute('UPDATE message_integrity SET original_size=7')
+        self.db.commit()
+        before = self.snapshot()
+        report = self.offline('repair-review', '--repair-message', 'a')
+        for field in ('Gmail ID a', original.name, pending.name, sha(b'edited'), sha(b'bad'),
+                      '6 bytes', '3 bytes', 'Recorded Gmail evidence: changed',
+                      'Original changed since staging: yes', 'Refused:', 'Pending file differs'):
+            self.assertIn(field, report)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_offline_review_decodes_headers_body_and_attachments(self):
+        def mail(version, other, data):
+            msg = EmailMessage()
+            msg['Subject'] = 'Café ' + version
+            msg['From'] = 'from@example.invalid'
+            msg['To'] = 'to@example.invalid'
+            msg['Date'] = 'Fri, 1 Jan 2021 12:00:00 +0000'
+            msg['Message-ID'] = f'<{version}@example.invalid>'
+            msg.set_content('Long ' * 200 + 'café ' + version, cte='base64')
+            msg.add_alternative('<html>PRIVATE</html>', subtype='html')
+            for name in ['report.bin', other]:
+                msg.add_attachment(data, maintype='application', subtype='octet-stream', filename=name)
+            return msg.as_bytes()
+
+        local = mail('old', 'gone.bin', b'x' * 1024)
+        remote = mail('new', 'added.bin', b'y' * 1024)
+        self.message('a', local=local, remote=remote)
+        self.backup('--verify-online')
+        before = self.snapshot()
+        report = self.offline('repair-review', '--repair-message', 'a')
+        for field in ('Eligible:', 'Original changed since staging: no', sha(local), sha(remote),
+                      'Subject changed: Café old -> Café new', 'From: from@', 'To: to@', 'Date:',
+                      'Message-ID changed:', 'Plain text differs', 'café old', 'café new',
+                      'Changed Attachment', 'report.bin', '1024 bytes', sha(b'x' * 1024),
+                      sha(b'y' * 1024), 'Removed Attachment', 'gone.bin', 'Added Attachment',
+                      'added.bin', 'HTML omitted'):
+            self.assertIn(field, report)
+        self.assertNotIn('PRIVATE', report)
+        self.assertNotIn('eHh4eHh4', report)
+        self.assertNotIn('incomplete', report)
+        self.assertLess(len(report), 4000)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_review_incomplete_malformed_large_and_undecodable(self):
+        for uid, data in [('broken', b'Content-Type: multipart/mixed; boundary=no\n\n--wrong'),
+                          ('bad', b'Content-Transfer-Encoding: base64\n\n?%'),
+                          ('encoding', b'Content-Type: text/plain; charset=no-such-codec\n\nabc'),
+                          ('header', b'Subject: ' + b'x' * 20000 + b'\n\nbody'),
+                          ('large', b'\n' + b'x' * (4 * 1024 * 1024))]:
+            self.message(uid, local=data, remote=b'Subject: Safe\n\ntext')
+        self.backup('--verify-online')
+        for uid in self.mail:
+            with self.subTest(uid=uid):
+                report = self.offline('repair-review', '--repair-message', uid)
+                self.assertIn('MIME comparison incomplete', report)
+                self.assertNotIn('identical', report.lower())
+                self.assertLess(len(report), 2000)
+                self.assertIn('Eligible:', report)
+
+    def test_review_limits_parts_and_sanitizes_mail_text(self):
+        msg = EmailMessage()
+        msg.set_content('example\x1b[31mred')
+        for i in range(25):
+            msg.add_attachment(b'item', maintype='application', subtype='octet-stream',
+                               filename=f'{i}.bin')
+        self.message('a', local=b'Subject: Local\n\nold', remote=msg.as_bytes())
+        self.backup('--verify-online')
+        report = self.offline('repair-review', '--repair-message', 'a')
+        self.assertIn('MIME comparison incomplete', report)
+        self.assertIn('parts omitted', report)
+        self.assertIn('example', report)
+        self.assertNotIn('\x1b', report)
+        self.assertLess(report.count('Added Attachment'), 20)
+
+    def test_review_automatic_recovery_conflict_without_staged_file(self):
+        self.message('a', local=b'', reference=b'prior')
+        self.backup()
+        before = self.snapshot()
+        report = self.offline('repair-review', '--repair-message', 'a')
+        self.assertIn('Unresolved reference conflict', report)
+        self.assertIn('No staged file', report)
+        self.assertIn('Original changed since staging: unknown', report)
+        self.assertIn(sha(b'prior'), report)
+        self.assertIn('Skipped conflicts: 1', self.offline('repair-local', '--repair-all'))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_read_only_actions_neither_create_wal_files_nor_ignore_uncheckpointed_rows(self):
+        self.stage()
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('UPDATE message_integrity SET original_size=7')
+        self.db.commit()
+        actions = [('repair-review', '--repair-message', 'a'), ('repair-local', '--repair-all', '--dry-run')]
+        before = self.snapshot()
+        for args in actions:
+            with self.assertRaisesRegex(SystemExit, 'nonempty SQLite WAL'):
+                self.offline(*args)
+        self.assertEqual(self.snapshot(), before)
+        self.db.close()
+        before = self.snapshot()
+        self.assertIn('Refused:', self.offline(*actions[0]))
+        with self.assertRaises(SystemExit):
+            self.offline(*actions[1])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_review_empty_legacy_and_missing_database(self):
+        self.db.execute('DROP TABLE message_integrity')
+        self.db.commit()
+        before = self.snapshot()
+        self.assertIn('Pending repairs: 0\nConflicts: 0', self.offline('repair-review'))
+        for args in [('--dry-run',), ()]:
+            self.assertIn('Candidates: 0', self.offline('repair-local', '--repair-all', *args))
+        with self.assertRaises(SystemExit):
+            self.offline('repair-review', '--repair-message', 'unknown')
+        self.assertEqual(self.snapshot(), before)
+        self.folder = self.folder / 'missing'
+        for args in [('repair-review',), ('repair-local', '--repair-all', '--dry-run')]:
+            with self.assertRaises(SystemExit):
+                self.offline(*args)
+        self.assertFalse(self.folder.exists())
 
     def test_report_reads_only_database_including_unverified_messages(self):
         self.message('missing', local=None)

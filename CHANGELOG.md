@@ -2,12 +2,9 @@
 
 ## 1.97+cx.5 (unreleased)
 
-- Add offline `repair-review` for pending IDs, conflicts and bounded MIME
-  comparisons with `--repair-message ID`.
-- Add explicit `repair-local --repair-all` for eligible staged repairs.
-  Skip conflicts and preserve each original separately in quarantine.
-- Preview either selection with `--dry-run`. Bulk runs and previews report
-  outcomes per message and summarize refusals, failures and skipped conflicts.
+- Review pending repairs and compare message contents offline with `repair-review`.
+- Approve eligible staged repairs with `repair-local --repair-all` or preview either selection with `--dry-run`.
+- Report conflicts, quarantine paths and recovery steps when a replacement cannot be recorded.
 
 ## 1.97+cx.4 (unreleased)
 

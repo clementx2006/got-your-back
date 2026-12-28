@@ -2388,6 +2388,11 @@ def file_identity(path):
   return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+JOURNAL_GUIDANCE = ('Stop all backup jobs and preserve the database and its sidecar files. '
+                    'Do not delete any logs or journals. On a writable local backup, run '
+                    'verify-local to let SQLite recover, then retry. This updates verification scores.')
+
+
 def repair_connection(folder, readonly):
   db = folder / 'msg-db.sqlite'
   if db.is_symlink() or not db.is_file():
@@ -2402,7 +2407,7 @@ def repair_connection(folder, readonly):
       if wal_mode:
         try:
           if Path(str(db) + '-wal').lstat().st_size:
-            sys.exit('Cannot review safely with a nonempty SQLite WAL. Close backup writers first.')
+            sys.exit('Cannot review safely with a nonempty SQLite WAL. ' + JOURNAL_GUIDANCE)
         except FileNotFoundError:
           pass
         mode += '&immutable=1'
@@ -2486,12 +2491,18 @@ def check_repair(conn, folder, row):
     except (OSError, ValueError, RuntimeError) as exc:
       reasons.append(f'Pending file unavailable: {exc}')
 
-  # Check an existing quarantine without creating it in review or preview.
+  # Test directory access without creating any files, even in a preview.
+  if original and not os.access(original.path.parent, os.W_OK | os.X_OK):
+    reasons.append(f'Message directory is not writable: {original.path.parent}')
+  quarantine = folder / QUARANTINE_DIR
   try:
-    if not stat.S_ISDIR((folder / QUARANTINE_DIR).lstat().st_mode):
+    if not stat.S_ISDIR(quarantine.lstat().st_mode):
       reasons.append('Unsafe quarantine directory')
+    elif not os.access(quarantine, os.W_OK | os.X_OK):
+      reasons.append(f'Quarantine directory is not writable: {quarantine}')
   except FileNotFoundError:
-    pass
+    if not os.access(folder, os.W_OK | os.X_OK):
+      reasons.append(f'Cannot create quarantine. Backup directory is not writable: {folder}')
   except OSError as exc:
     reasons.append(f'Cannot inspect quarantine: {exc}')
   return RepairCheck(original, staged, evidence == snapshot, reasons)
@@ -2524,10 +2535,7 @@ def review_detail(conn, folder, row, conflict):
     print('  Refused:', '. '.join(brief(reason) for reason in check.reasons))
   else:
     print('  Eligible: original and staged files match their recorded evidence')
-  if check.original and check.staged:
-    compare_mime(check.original, check.staged)
-  else:
-    print('  MIME comparison incomplete: both files are required')
+  compare_mime(check.original, check.staged)
 
 
 def repair_review(folder, selected):
@@ -2561,7 +2569,14 @@ def repair_review(folder, selected):
       sys.exit(1)
 
 
-def install_repair(conn, folder, row, check):
+@dataclass
+class RepairProgress:
+  # These filesystem changes survive a transaction rollback, even at COMMIT.
+  saved: Optional[Path] = None
+  replaced: bool = False
+
+
+def install_repair(conn, folder, row, check, progress):
   """Install only after validation within the same write transaction."""
   uid, num = row['uid'], row['message_num']
   pending = check.staged.path
@@ -2572,71 +2587,106 @@ def install_repair(conn, folder, row, check):
   quarantine = repair_directory(folder, QUARANTINE_DIR)
   temp = verified_temp(original.parent, pending, row['gmail_size'], row['gmail_sha256'])
   try:
-    saved = verified_temp(quarantine, original, size, row['local_sha256'], f'{num}-')
+    progress.saved = verified_temp(quarantine, original, size, row['local_sha256'], f'{num}-')
     sync_directory(quarantine)
     sync_directory(folder)
     if original.resolve() != original or file_identity(original) != before:
       raise ValueError('Original changed during repair')
     os.replace(temp, original)
+    progress.replaced = True
     sync_directory(original.parent)
   finally:
     if temp.exists():
       temp.unlink()
   if file_sha256(original, row['gmail_size']) != row['gmail_sha256']:
-    raise OSError(f'Installed file verification failed. Original saved in {saved}')
+    raise OSError('Installed file verification failed')
   record_confidence(conn, num, 3)
   conn.execute('DELETE FROM pending_repairs WHERE message_num=? AND uid=?', (num, uid))
-  return pending, saved
+  return pending
+
+
+def report_repair_failure(uid, exc, progress, dry_run):
+  if progress.replaced:
+    print(f'Repair {brief(uid)}: file was replaced but the repair was not recorded. '
+          f'{brief(exc, 600)}', file=sys.stderr)
+  else:
+    action = 'Would refuse' if dry_run else 'Cannot repair'
+    print(f'{action} {brief(uid)}: {brief(exc, 600)}', file=sys.stderr)
+  if progress.saved:
+    print(f'Original saved in {progress.saved}', file=sys.stderr)
+  if progress.replaced:
+    print('Keep the staged and quarantine copies. Run backup --verify-online '
+          'with this message in scope to verify the installed file and clear the pending '
+          'repair if it matches. Offline repair refuses changed originals.', file=sys.stderr)
 
 
 def repair_local(folder, selected, repair_all=False, dry_run=False):
   folder = Path(folder).resolve()
-  eligible = completed = failed = conflicts = 0
+  considered = eligible = completed = failed = conflicts = 0
   with repair_connection(folder, readonly=dry_run) as conn:
     check_integrity_version(conn)
     candidates = repair_candidates(conn) if repair_all else dict.fromkeys(selected)
-    for uid, proposal in candidates.items():
-      if repair_all and proposal is None:
-        print(f'Skipped {brief(uid)}: Unresolved reference conflict')
-        conflicts += 1
-        continue
-      try:
-        with conn:
-          # Re-read the proposal under the write lock for every installation.
-          if not conn.in_transaction:
-            conn.execute('BEGIN' if dry_run else 'BEGIN IMMEDIATE')
-          rows = pending_rows(conn, uid)
-          if not rows:
-            raise ValueError('No pending repair')
-          if len(rows) > 1 or rows[0]['conflict']:
-            raise ValueError('Unresolved reference conflict')
-          row = rows[0]
-          if repair_all and row != proposal:
-            raise ValueError('Pending repair changed during this batch')
-          check = check_repair(conn, folder, row)
-          if check.reasons:
-            raise ValueError('. '.join(check.reasons))
-          eligible += 1
-          if dry_run:
-            print(f'Would repair {brief(uid)}: original and staged files match their recorded evidence')
-            continue
-          pending, saved = install_repair(conn, folder, row, check)
-      except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        action = 'Would refuse' if dry_run else 'Cannot repair'
-        print(f'{action} {brief(uid)}: {brief(exc, 600)}', file=sys.stderr)
-        failed += 1
-        continue
-      completed += 1
-      print(f'Repaired {brief(uid)}. Original saved in {saved}')
-      try:
-        pending.unlink()
-      except OSError as exc:
-        print(f'Could not remove staged copy {pending}: {exc}', file=sys.stderr)
-  if repair_all or dry_run:
-    print('Dry run (no changes)' if dry_run else 'Repair summary')
-    print(f'Candidates: {len(candidates)}  Eligible: {eligible}  Completed: {completed}  '
-          f'Refused or failed: {failed}  Skipped conflicts: {conflicts}')
-    print(f'Quarantine directory for originals: {folder / QUARANTINE_DIR}')
+    try:
+      for uid, proposal in candidates.items():
+        considered += 1
+        if repair_all and proposal is None:
+          print(f'Skipped {brief(uid)}: Unresolved reference conflict')
+          conflicts += 1
+          continue
+        progress = RepairProgress()
+        starting = True
+        try:
+          with conn:
+            # Re-read the proposal under the write lock for every installation.
+            if not conn.in_transaction:
+              conn.execute('BEGIN' if dry_run else 'BEGIN IMMEDIATE')
+            starting = False
+            rows = pending_rows(conn, uid)
+            if not rows:
+              raise ValueError('No pending repair')
+            if len(rows) > 1 or rows[0]['conflict']:
+              raise ValueError('Unresolved reference conflict')
+            row = rows[0]
+            if repair_all and row != proposal:
+              raise ValueError('Pending repair changed during this batch')
+            check = check_repair(conn, folder, row)
+            if check.reasons:
+              raise ValueError('. '.join(check.reasons))
+            eligible += 1
+            if dry_run:
+              print(f'Would repair {brief(uid)}: original and staged files match their recorded evidence')
+              continue
+            pending = install_repair(conn, folder, row, check, progress)
+        except KeyboardInterrupt:
+          if progress.saved:
+            print(f'Original saved in {progress.saved}. If the file was replaced, '
+                  'keep both copies and run backup --verify-online with this message in scope.',
+                  file=sys.stderr)
+          raise
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+          failed += 1
+          report_repair_failure(uid, exc, progress, dry_run)
+          if starting and getattr(exc, 'sqlite_errorname', '') in ('SQLITE_BUSY', 'SQLITE_LOCKED'):
+            print('Database locked. Stop other backup jobs and retry.', file=sys.stderr)
+            break
+          continue
+        completed += 1
+        print(f'Repaired {brief(uid)}. Original saved in {progress.saved}')
+        try:
+          pending.unlink()
+        except OSError as exc:
+          print(f'Could not remove staged copy {pending}: {exc}', file=sys.stderr)
+    except KeyboardInterrupt:
+      print('Interrupted. No changes made.' if dry_run else 'Interrupted. Check the current message before retrying.')
+      raise
+    finally:
+      if repair_all or dry_run:
+        print('Dry run (no changes)' if dry_run else 'Repair summary')
+        print(f'Candidates: {considered}  Eligible: {eligible}  Completed: {completed}  '
+              f'Refused or failed: {failed}  Skipped conflicts: {conflicts}')
+        if considered < len(candidates):
+          print(f'{len(candidates) - considered} unprocessed')
+        print(f'Quarantine directory for originals: {folder / QUARANTINE_DIR}')
   if failed:
     sys.exit(1)
 
@@ -3304,6 +3354,9 @@ def _run(parsed):
         return integrity_report(options.local_folder)
       return verify_local(options.local_folder)
     except sqlite3.Error as exc:
+      if (options.action == 'repair-review' or options.dry_run) and \
+          getattr(exc, 'sqlite_errorname', '') == 'SQLITE_READONLY_ROLLBACK':
+        sys.exit('SQLite needs to recover a rollback journal. ' + JOURNAL_GUIDANCE)
       sys.exit(f'Cannot verify backup database: {exc}')
   doGYBCheckForUpdates(debug=options.debug)
   if options.version:

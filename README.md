@@ -180,79 +180,22 @@ GYB retains the reference and both files for manual review. For missing
 or empty files, automatic recovery still installs the verified download.
 Any differing prior hash remains visible as a conflict.
 
-## Review and approve repairs offline
+## Repair damaged messages
 
-Keep the backup idle and on a local filesystem. These actions need no
-credentials or network access. `integrity-report` shows the last recorded
-scores and evidence, counting messages without evidence as 0.
-`repair-review` lists pending Gmail IDs and conflicts. Neither overview
-scans message files.
+If an online check finds that a saved email doesn't match Gmail, GYB downloads a fresh copy and waits for your approval. These commands work offline. Stop other GYB jobs first.
 
 ```sh
-gyb --action integrity-report --local-folder "/path/to/backup"
+# See what needs attention
 gyb --action repair-review --local-folder "/path/to/backup"
-gyb --action repair-review --local-folder "/path/to/backup" --repair-message 18af01
-```
 
-Select an ID to check both files against the staging record and current
-Gmail evidence. Review shows important headers, a short excerpt around
-the first decoded plain-text difference per part, and attachment sizes
-and hashes. It omits HTML and attachment contents. MIME comparison is
-advisory and can be incomplete for malformed, nested or large messages.
-It parses up to 4 MiB per file and shows up to 20 parts, differences first.
-File hashing and repair checks still cover the entire file.
-
-Preview selected IDs or all staged repairs without changing the backup.
-Review and preview stop if a nonempty SQLite write-ahead log prevents
-a read-only check. Close backup writers and retry. Keep any log files.
-
-```sh
-gyb --action repair-local --local-folder "/path/to/backup" --repair-message 18af01 --dry-run
+# Preview the repairs
 gyb --action repair-local --local-folder "/path/to/backup" --repair-all --dry-run
-```
 
-To apply repairs, choose **one** selection method. Repeat `--repair-message`
-for individual approvals or spell out `--repair-all` to approve every
-eligible staged repair in this backup. A preview grants no approval.
-
-```sh
-gyb --action repair-local --local-folder "/path/to/backup" --repair-message 18af01 --repair-message 18af02
+# Apply them
 gyb --action repair-local --local-folder "/path/to/backup" --repair-all
 ```
 
-GYB rechecks each proposal before installation. It refuses unsafe paths,
-changed originals or evidence, and missing or altered staged files. It
-saves a unique original in `quarantine/`, atomically replaces the file and
-verifies it before recording score 3. Each repair commits separately.
-One failure leaves other IDs eligible for processing.
-
-Bulk and preview summaries count distinct Gmail IDs. Unstaged failures
-are outside the batch. Eligible counts include later installation failures.
-Previews always complete zero replacements.
-
-- **0** means review succeeded or no repair was refused or failed.
-  Reviewing a refused proposal, an empty batch and conflicts skipped by
-  `--repair-all` all return 0.
-- **1** indicates a missing requested ID, database error, refusal or repair
-  failure, including a preview refusal or an explicitly selected conflict.
-- **2** indicates invalid arguments, including mixed selection options.
-
-If the original changed after staging, use `integrity-report` to locate both
-files. For an ordinary pending repair, save a copy of the changed original
-and move the staged file to a separate safe location outside the backup.
-Leave the original in place and rerun `backup --verify-online` with the
-message in scope. Review the new comparison before approving any repair.
-Keep both copies for manual review if Gmail is unavailable or GYB reports a conflict.
-
-Keep the backup idle during verification and repair. An interruption after
-replacement can leave a pending entry alongside the installed file. Keep
-the quarantine and staged copies. A subsequent `--verify-online` check can
-confirm the recovered file and clear that entry without deleting either copy.
-
-The schema stays at version 6. GYB uses `message_integrity` and adds
-`pending_repairs` only when needed. Older clients may ignore these tables
-and leave stale evidence or repair records if they write to the backup.
-Use cx.5 for writes while repairs are pending.
+Your originals are kept in the `quarantine` folder. Conflicts are skipped so you can check them yourself. See the [repair guide](https://github.com/clementx2006/got-your-back/blob/main/docs/repair.md) for single repairs, conflicts and failed repairs.
 
 ## Gmail quota and performance
 

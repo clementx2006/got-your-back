@@ -734,6 +734,7 @@ class OnlineTests(unittest.TestCase):
         self.assertLess(len(report), 4000)
         self.assertEqual(self.snapshot(), before)
 
+    @patch('gyb_review.MAX_BYTES', 4 * 1024 * 1024)  # Keep the oversized fixture small.
     def test_review_incomplete_malformed_large_and_undecodable(self):
         for uid, data in [('broken', b'Content-Type: multipart/mixed; boundary=no\n\n--wrong'),
                           ('bad', b'Content-Transfer-Encoding: base64\n\n?%'),
@@ -810,6 +811,238 @@ class OnlineTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.offline(*args)
         self.assertFalse(self.folder.exists())
+
+    def stage_batch(self):
+        paths = [self.message(uid, local=uid.encode()) for uid in 'abc']
+        self.backup('--verify-online')
+        return paths
+
+    def check_unrecorded_replacement(self, paths):
+        with self.assertRaises(SystemExit) as failure:
+            self.offline('repair-local', '--repair-all')
+        self.assertEqual(failure.exception.code, 1)
+        self.assertEqual([path.read_bytes() for path in paths], [b'new'] * 3)
+        self.assertEqual([self.evidence(uid)[2] for uid in 'abc'], [3, -1, 3])
+        self.assertEqual(self.staged('b').read_bytes(), b'new')
+        saved, = (self.folder / 'quarantine').glob('2-*')
+        self.assertEqual(saved.read_bytes(), b'b')
+        self.assertIn('Eligible: 3  Completed: 2  Refused or failed: 1', self.output.getvalue())
+        error = self.stderr.getvalue()
+        self.assertIn('b: file was replaced but the repair was not recorded', error)
+        self.assertIn(str(saved), error)
+        self.assertIn('backup --verify-online', error)
+
+    def test_bulk_commit_error_reports_replacement_and_continues(self):
+        paths = self.stage_batch()
+        conn = sqlite3.connect(self.folder / 'msg-db.sqlite', cached_statements=0)
+        commits = count(1)
+
+        def authorize(action, operation, *args):
+            if action == sqlite3.SQLITE_TRANSACTION and operation == 'COMMIT' and next(commits) == 2:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(authorize)
+        with patch.object(gyb.sqlite3, 'connect', return_value=conn):
+            self.check_unrecorded_replacement(paths)
+        self.refuse('b')
+        self.assertIn('Original changed since staging', self.stderr.getvalue())
+        self.assertEqual(self.evidence('b')[2], -1)
+
+    def test_bulk_sync_error_reports_replacement_and_continues(self):
+        paths = self.stage_batch()
+        sync = gyb.sync_directory
+        failed = False
+
+        def fail_after_replace(directory):
+            nonlocal failed
+            if directory == self.folder and paths[1].read_bytes() == b'new' and not failed:
+                failed = True
+                raise OSError('directory sync failed')
+            sync(directory)
+
+        with patch.object(gyb, 'sync_directory', fail_after_replace):
+            self.check_unrecorded_replacement(paths)
+
+    def test_pre_replace_failure_reports_exact_quarantine_path(self):
+        original, _ = self.stage()
+        with patch.object(gyb.os, 'replace', side_effect=OSError('permission denied')):
+            self.refuse()
+        saved, = (self.folder / 'quarantine').iterdir()
+        self.assertEqual(saved.read_bytes(), original.read_bytes())
+        self.assertIn(str(saved), self.stderr.getvalue())
+        self.assertNotIn('file was replaced', self.stderr.getvalue())
+
+    def test_real_repairs_lock_before_revalidation(self):
+        self.stage_batch()
+        conn = sqlite3.connect(self.folder / 'msg-db.sqlite')
+        trace = []
+        conn.set_trace_callback(trace.append)
+        with patch.object(gyb.sqlite3, 'connect', return_value=conn):
+            self.offline('repair-local', '--repair-all')
+        self.assertEqual(trace.count('BEGIN IMMEDIATE'), 3)
+        for i, query in enumerate(trace):
+            if 'FROM pending_repairs WHERE uid=' in query:
+                self.assertEqual([q for q in trace[:i] if q.startswith(('BEGIN', 'COMMIT'))][-1],
+                                 'BEGIN IMMEDIATE')
+
+    def test_failed_staged_cleanup_warns_and_continues(self):
+        paths = self.stage_batch()
+        pending = self.staged('b')
+        unlink = Path.unlink
+
+        def fail_one(path, *args, **kwargs):
+            if path == pending:
+                raise PermissionError('busy')
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', fail_one):
+            report = self.offline('repair-local', '--repair-all')
+        self.assertIn('Completed: 3', report)
+        self.assertIn(f'Could not remove staged copy {pending}', self.stderr.getvalue())
+        self.assertEqual(pending.read_bytes(), b'new')
+        self.assertEqual([path.read_bytes() for path in paths], [b'new'] * 3)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM pending_repairs').fetchone(), (0,))
+
+    def test_both_temporary_copies_are_verified_before_replacement(self):
+        original, staged = self.stage()
+        copy = gyb.shutil.copyfileobj
+        for corrupt in (staged, original):
+            def damage(source, target, **kwargs):
+                if Path(source.name) == corrupt:
+                    target.write(b'bad')  # same length, wrong hash
+                else:
+                    copy(source, target, **kwargs)
+
+            with self.subTest(source=corrupt), patch.object(gyb.shutil, 'copyfileobj', damage), \
+                    patch.object(gyb.os, 'replace') as replace:
+                self.refuse()
+                replace.assert_not_called()
+                self.assertIn('File verification failed', self.stderr.getvalue())
+                self.assertFalse(list((self.folder / 'quarantine').iterdir()))
+                self.assertFalse(list(self.folder.glob('.gyb-*')))
+
+    def test_download_size_must_match_reference_even_if_file_matches_download(self):
+        self.stage()
+        self.db.execute('UPDATE pending_repairs SET reference_size=4')
+        self.db.execute('UPDATE message_integrity SET original_size=4')
+        self.db.commit()
+        self.refuse()
+        self.assertIn('Gmail size differs from the recorded reference', self.stderr.getvalue())
+
+    def test_edit_during_inspection_refuses_repair(self):
+        original, _ = self.stage()
+        digest = gyb.file_sha256
+
+        def edit(path, size):
+            result = digest(path, size)
+            if path == original:
+                original.write_bytes(b'changed')
+            return result
+
+        with patch.object(gyb, 'file_sha256', edit):
+            self.refuse()
+        self.assertIn('File changed during inspection', self.stderr.getvalue())
+        self.assertFalse((self.folder / 'quarantine').exists())
+
+    def test_database_symlink_refused_by_all_repair_actions(self):
+        self.stage()
+        db = self.folder / 'msg-db.sqlite'
+        self.db.close()
+        target = db.rename(self.folder / 'actual.sqlite')
+        db.symlink_to(target)
+        for args in [('repair-review',), ('repair-local', '--repair-all'),
+                     ('repair-local', '--repair-all', '--dry-run')]:
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, 'unsafe backup database'):
+                self.offline(*args)
+
+    def test_read_only_directories_refused_without_writes(self):
+        paths = self.stage_batch()
+        quarantine = self.folder / 'quarantine'
+        for directory in (self.folder, quarantine):
+            if directory == quarantine:
+                quarantine.mkdir()
+            with self.subTest(directory=directory):
+                directory.chmod(0o555)
+                try:
+                    before = self.snapshot()
+                    with self.assertRaises(SystemExit) as failure:
+                        self.offline('repair-local', '--repair-all', '--dry-run')
+                    self.assertEqual(failure.exception.code, 1)
+                    self.assertIn('Eligible: 0', self.output.getvalue())
+                    self.assertIn('not writable', self.stderr.getvalue())
+                    self.assertIn('not writable', self.offline('repair-review', '--repair-message', 'a'))
+                    self.assertEqual(self.snapshot(), before)
+                finally:
+                    directory.chmod(0o755)
+        self.assertEqual(paths[0].read_bytes(), b'a')
+
+    def test_read_only_message_directory_with_writable_quarantine(self):
+        self.message('a')
+        self.backup('--verify-online')
+        (self.folder / 'quarantine').mkdir()
+        access = os.access
+        with patch.object(gyb.os, 'access', side_effect=lambda path, mode:
+                          path != self.folder and access(path, mode)):
+            self.refuse()
+        self.assertIn('Message directory is not writable', self.stderr.getvalue())
+
+    def test_partial_summary_on_bulk_interrupt(self):
+        paths = self.stage_batch()
+        replace = os.replace
+
+        def stop(source, destination):
+            if destination == paths[1]:
+                raise KeyboardInterrupt
+            replace(source, destination)
+
+        with patch.object(gyb.os, 'replace', stop), self.assertRaises(KeyboardInterrupt):
+            self.offline('repair-local', '--repair-all')
+        self.assertIn('Interrupted', self.output.getvalue())
+        self.assertIn('Completed: 1', self.output.getvalue())
+        self.assertIn(str(self.folder / 'quarantine'), self.output.getvalue())
+        saved, = (self.folder / 'quarantine').glob('2-*')
+        self.assertIn(str(saved), self.stderr.getvalue())
+
+    def test_database_lock_stops_repeated_write_attempts(self):
+        self.stage_batch()
+        self.db.execute('BEGIN IMMEDIATE')
+        conn = sqlite3.connect(self.folder / 'msg-db.sqlite', timeout=0)
+        trace = []
+        conn.set_trace_callback(trace.append)
+        with patch.object(gyb.sqlite3, 'connect', return_value=conn), self.assertRaises(SystemExit):
+            self.offline('repair-local', '--repair-all')
+        self.assertEqual(trace.count('BEGIN IMMEDIATE'), 1)
+        self.assertIn('2 unprocessed', self.output.getvalue())
+
+    def test_journal_recovery_guidance_is_read_only(self):
+        self.stage()
+        self.db.close()
+        # A nonzero journal header triggers SQLite's read-only rollback error.
+        journal = self.folder / 'msg-db.sqlite-journal'
+        journal.write_bytes(bytes.fromhex('d9d505f920a163d7') + bytes(1024))
+        for suffix in ('journal', 'wal'):
+            if suffix == 'wal':
+                journal.unlink()
+                with sqlite3.connect(self.folder / 'msg-db.sqlite') as conn:
+                    conn.execute('PRAGMA journal_mode=WAL')
+                conn.close()
+                (self.folder / 'msg-db.sqlite-wal').write_bytes(b'stale')
+            before = self.snapshot()
+            for args in [('repair-review',), ('repair-local', '--repair-all', '--dry-run')]:
+                with self.subTest(suffix=suffix, args=args), self.assertRaisesRegex(
+                        SystemExit, 'Do not delete.*verify-local'):
+                    self.offline(*args)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_missing_staged_file_still_reviews_original_headers(self):
+        self.message('a', local=b'Subject: readable\nFrom: a@example.invalid\n\nbody')
+        self.backup('--verify-online')
+        self.staged().unlink()
+        report = self.offline('repair-review', '--repair-message', 'a')
+        self.assertIn('readable', report)
+        self.assertIn('a@example.invalid', report)
+        self.assertIn('MIME comparison incomplete: staged', report)
 
     def test_report_reads_only_database_including_unverified_messages(self):
         self.message('missing', local=None)

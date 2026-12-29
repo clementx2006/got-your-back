@@ -7,7 +7,7 @@ is an independently maintained fork of
 originally written by [Jay Lee](mailto:jay0lee@gmail.com).
 The [Apache License 2.0](LICENSE) and upstream copyright notices remain in place.
 
-This fork builds on upstream **1.97**. The current release candidate is
+This fork builds on upstream **1.97**. The current release is
 **1.97+cx.6**. See the [changelog](CHANGELOG.md) for changes and
 [restore limitations](CHANGELOG.md#restore-reconciliation).
 
@@ -19,14 +19,14 @@ The installer needs Python 3.9 or later, `curl`, `tar` and `lipo` (Apple Command
 Line Tools). The installed app includes its own Python runtime.
 
 The [fork releases page](https://github.com/clementx2006/got-your-back/releases)
-will host the archive and its SHA-256 file. Until both are published, use
-the [local build](#local-macos-arm64-build) and [archive instructions](#archive-and-sha-256).
+hosts the archive and its SHA-256 file. You can also make a
+[local build](#local-macos-arm64-build).
 Use this fork's installer with the fork's assets.
 
 ### Install from a published release
 
 Run these commands in zsh from the directory containing this fork's
-[`install-gyb.sh`](install-gyb.sh). After publication you can also download
+[`install-gyb.sh`](install-gyb.sh). You can also download
 the script from the source tree at tag `v1.97+cx.6`.
 
 ```sh

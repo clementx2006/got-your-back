@@ -1,17 +1,17 @@
 # Changelog
 
-## 1.97+cx.6 (unreleased)
+## 1.97+cx.6 (2026-12-29)
 
 - Add offline `health-report` with separate exit codes for problems and incomplete checks.
 - Add `snapshot-db` with validated SQLite snapshots and configurable retention (14 by default).
 
-## 1.97+cx.5 (unreleased)
+## 1.97+cx.5 (included in 1.97+cx.6)
 
 - Review pending repairs and compare message contents offline with `repair-review`.
 - Approve eligible staged repairs with `repair-local --repair-all` or preview either selection with `--dry-run`.
 - Report conflicts, quarantine paths and recovery steps when a replacement cannot be recorded.
 
-## 1.97+cx.4 (unreleased)
+## 1.97+cx.4 (included in 1.97+cx.6)
 
 - Add optional `--verify-online` and `--verify-limit` to backup. Check known
   hashes locally and compare failures first using the label refresh request.
@@ -20,7 +20,7 @@
 - Add offline `integrity-report` and explicit `repair-local --repair-message ID`
   with quarantine, atomic replacement and readback verification.
 
-## 1.97+cx.3 (unreleased)
+## 1.97+cx.3 (included in 1.97+cx.6)
 
 - Verify new raw Gmail downloads before atomic publication and record
   SHA-256, exact length and Gmail size estimate without extra requests.
